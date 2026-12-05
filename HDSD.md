@@ -12,8 +12,9 @@ Tài liệu này cung cấp cẩm nang chi tiết từ cài đặt, cấu hình,
 4. [Bảng Điều Khiển TUI & Lệnh CLI](#4-bảng-điều-khiển-tui--lệnh-cli)
 5. [11 Cơ Chế Phát Hiện Spam & Chống Khóa Nhầm](#5-11-cơ-chế-phát-hiện-spam--chống-khóa-nhầm)
 6. [Cơ Chế Điểm Rủi Ro Tổng Hợp (Composite Risk Score)](#6-cơ-chế-điểm-rủi-ro-tổng-hợp-composite-risk-score)
-7. [Quy Trình Chuẩn Xử Lý Sự Cố (SOP)](#7-quy-trình-chuẩn-xử-lý-sự-cố-sop)
-8. [Gỡ Cài Đặt (Uninstall)](#8-gỡ-cài-đặt-uninstall)
+7. [Checklist Triển Khai Production An Toàn](#7-checklist-triển-khai-production-an-toàn)
+8. [Quy Trình Chuẩn Xử Lý Sự Cố (SOP)](#8-quy-trình-chuẩn-xử-lý-sự-cố-sop)
+9. [Gỡ Cài Đặt (Uninstall)](#9-gỡ-cài-đặt-uninstall)
 
 ---
 
@@ -25,13 +26,13 @@ Tài liệu này cung cấp cẩm nang chi tiết từ cài đặt, cấu hình,
 - **Zero Mail Server / OS Mutation (Tuyệt đối không can thiệp cấu hình hệ thống)**:
   - Ứng dụng **chỉ đọc (read-only)** log và trạng thái queue của mail server.
   - Tuyệt đối **không bao giờ** chạy các lệnh thay đổi cấu hình Postfix (`postconf -e`), Zimbra (`zmlocalconfig -e`, `zmprov mcf/ms/mc/md`), không tự khởi động lại dịch vụ (`zmcontrol`, `postfix reload`, `systemctl`), không tác động tới tường lửa (`iptables`, `nftables`, `firewalld`, `fail2ban`) hay kernel (`sysctl`).
-- **Phạm vi xử lý sự cố duy nhất**:
-  - Khi phát hiện một tài khoản đạt ngưỡng **CRITICAL** (chắc chắn bị botnet spam/compromised), công cụ chỉ thực hiện đúng 2 thao tác an toàn:
-    1. Khóa tài khoản duy nhất đó: `zmprov ma <account> zimbraAccountStatus locked`
+- **Phạm vi xử lý sự cố duy nhất (Single-JVM tối ưu)**:
+  - Khi phát hiện một tài khoản đạt ngưỡng **CRITICAL** (chắc chắn bị botnet spam/compromised), công cụ gộp các thao tác vào **duy nhất 1 phiên JVM `zmprov`** (giảm ~50% xung CPU/RAM, hoàn tất ~10 giây):
+    1. Khóa tài khoản duy nhất đó: `zmprov ma <account> zimbraAccountStatus locked` (kèm xác minh trạng thái `ga`).
     2. Xóa sạch cache xác thực của riêng tài khoản đó: `zmprov fc account <account>` (hủy ngay lập tức token Webmail/SOAP/ActiveSync của kẻ tấn công mà không làm gián đoạn bất kỳ người dùng nào khác).
 - **Tiêu thụ tài nguyên siêu thấp**:
-  - Không chạy daemon chạy nền tốn RAM, tự hạ mức ưu tiên xử lý (`nice -n 19`, `ionice -c 3`).
-  - Lọc log thời gian thực với bộ đệm `mktime()` cache theo từng giây và pre-filter bằng C-grep, chiếm dưới **25MB RAM** và hoàn tất chu kỳ quét trong **1-2 giây**.
+  - Không chạy daemon chạy nền tốn RAM, có khóa `flock` chống chồng chéo chu kỳ cron, tự hạ mức ưu tiên xử lý (`nice -n 19`, `ionice -c 3`).
+  - Lọc log thời gian thực với bộ đệm `mktime()` cache theo từng giây, pre-filter bằng C-grep và cache domain qua `ldapsearch` (24 giờ, không gọi `zmprov` định kỳ), chiếm dưới **25MB RAM** và hoàn tất chu kỳ quét trong **1-2 giây**.
 
 ---
 
@@ -76,6 +77,16 @@ Toàn bộ dữ liệu của ứng dụng được đặt gọn gàng trong các
 | `/var/log/zimbra-spam-monitor.log` | Nhật ký hoạt động chi tiết dạng text thông thường. |
 | `/var/log/zimbra-spam-monitor-events.jsonl` | Nhật ký sự kiện dạng JSON Lines có cấu trúc (dành cho SIEM / Wazuh / ELK). |
 
+### Các tham số an toàn quan trọng trong `config.conf`:
+| Tham số | Mặc định | Tác dụng |
+| :--- | :--- | :--- |
+| `AUTO_LOCK_ON_CRITICAL` | `"true"` | Bật/tắt tự động khóa tài khoản khi đạt `CRITICAL` (nên đặt `"false"` trong 24–72 giờ đầu khi mới triển khai Production). |
+| `FLUSH_CACHE_ON_LOCK` | `"true"` | Xóa cache xác thực của riêng tài khoản bị khóa ngay trong cùng 1 phiên JVM `zmprov`. |
+| `AUTO_HOLD_QUEUE_ON_CRITICAL` | `"false"` | Tùy chọn tự động đưa thư đang chờ của tài khoản spam vào hàng đợi `Hold` (`postsuper -h`). |
+| `MAX_LOCKS_PER_CYCLE` | `5` | Cầu chì an toàn: giới hạn tối đa số tài khoản được tự khóa trong 1 chu kỳ quét (`0` = không giới hạn), tránh khóa hàng loạt khi có sự cố DNS/ISP. |
+| `PROTECTED_ACCOUNTS` | `""` | Danh sách email hoặc `@domain` (phân cách bằng dấu cách/phẩy) không bao giờ bị tự khóa (chỉ cảnh báo). Các tài khoản hệ thống Zimbra (`spam.*`, `ham.*`, `virus-quarantine.*`, `galsync.*`) luôn được bảo vệ mặc định. |
+| `TRUSTED_SUBMISSION_IPS` | `""` | Khai báo IP máy Mailbox nếu triển khai mô hình Zimbra Multi-Server (tách node MTA và Mailbox). |
+
 ### Hướng dẫn cấu hình `whitelist.conf`:
 File `/etc/zimbra-spam-monitor/whitelist.conf` hỗ trợ 2 cơ chế linh hoạt:
 1. **Miễn trừ hoàn toàn (Full Bypass)**: Bỏ qua kiểm tra hạn mức cho tài khoản nội bộ đặc biệt hoặc toàn bộ domain:
@@ -119,8 +130,12 @@ Hệ thống tự động mở giao diện điều khiển bằng phím mũi tê
 ==============================================================================
 ```
 
-### Các mục tinh chỉnh nổi bật trong Menu `[3]` (`Spam Limits & Schedule`):
-- `[4] Outbound Limits`: Cấu hình số lượng thư và người nhận trong khung 5 phút (`WARN_RECIPIENTS`, `CRIT_RECIPIENTS`).
+### Các mục tinh chỉnh trong Menu `[3]` (`Spam Limits & Schedule`):
+- `[1] Quick Preset`: Chọn nhanh bộ ngưỡng theo quy mô máy chủ (`Strict 50/100` | `Normal 100/200` | `High-Volume 200/400`).
+- `[2] Check Schedule`: Thay đổi tần suất cron (`1/2/5/10/15/30` phút) hoặc chọn `[7] Pause Cron Schedule` để tạm dừng lịch quét.
+- `[3] Repeat Cooldown`: Thời gian chờ giữa các lần lặp lại cùng mức cảnh báo cho 1 tài khoản (mặc định `30` phút).
+- `[4] Email Limit (5m)`: Cấu hình số lượng thư và người nhận trong khung 5 phút (`WARN_RECIPIENTS`, `CRIT_RECIPIENTS`).
+- `[5] Failed Rate (%)` & `[6] Queue Limit / User`: Ngưỡng tỷ lệ lỗi gửi và số thư tồn trong queue theo từng tài khoản.
 - `[7] Hourly Limit (1h)`: Cấu hình nhanh ngưỡng tích lũy theo giờ (`WARN_HOURLY_MESSAGES`, `CRIT_HOURLY_MESSAGES`).
 - `[8] Risk Score Engine`: Bật/Tắt chế độ chấm điểm rủi ro tổng hợp thông minh (`ON`/`OFF`).
 
@@ -132,13 +147,13 @@ Sysadmin có thể thực hiện mọi thao tác nhanh bằng một dòng lệnh
 
 | Lệnh CLI | Công dụng |
 | :--- | :--- |
-| `zimbra-spam-monitor --status` | Xem bảng thống kê lưu lượng 5 phút vừa qua, trạng thái queue và danh sách tài khoản đang bị khóa. |
+| `zimbra-spam-monitor --status` | Xem bảng thống kê lưu lượng 5 phút vừa qua, trạng thái kênh cảnh báo (`true` / `unconfigured` / `false`), hàng đợi Postfix và danh sách tài khoản đang bị khóa. |
 | `zimbra-spam-monitor --test` | Gửi cảnh báo kiểm tra thử nghiệm tới các kênh đã bật (Telegram, Email, Webhook). |
 | `zimbra-spam-monitor --unlock <user>` | Mở khóa tài khoản, hủy cooldown và **xóa sạch lịch sử 1h/24h** để người dùng gửi thư bình thường ngay lập tức. |
 | `zimbra-spam-monitor --whitelist-add <user>` | Thêm tài khoản/domain vào danh sách miễn trừ (tự động xóa trùng lặp). |
 | `zimbra-spam-monitor --whitelist-add <user> 500 1000` | Gán hạn mức gửi riêng (Cảnh báo: 500 / Khóa: 1000) cho tài khoản. |
-| `zimbra-spam-monitor --check-rbl` | Kiểm tra IP mail server có bị rơi vào các danh sách đen thế giới (DNSBL Spamhaus, Spamcop, Barracuda...) hay không. |
-| `zimbra-spam-monitor --audit` | Khảo sát an ninh Postfix & Zimbra (100% read-only): kiểm tra SPF, DMARC, Open Relay, Sender Login Mismatch... |
+| `zimbra-spam-monitor --check-rbl` | Kiểm tra IP public của mail server trên 5 DNSBL phổ biến (`zen.spamhaus.org`, `bl.spamcop.net`, `bl.mailspike.net`, `dnsbl-1.uceprotect.net`, `psbl.surriel.com`), tự lọc mã lỗi truy vấn `127.255.255.x` của Spamhaus. |
+| `zimbra-spam-monitor --audit` | Khảo sát an ninh Postfix & Zimbra (100% read-only): kiểm tra SPF, DMARC, `smtpd_sender_login_maps`, `smtpd_reject_unlisted_sender`, rate limit, trạng thái cấu hình cảnh báo và quyền đọc `mailbox.log`/`audit.log`. |
 
 ---
 
@@ -151,7 +166,7 @@ Sysadmin có thể thực hiện mọi thao tác nhanh bằng một dòng lệnh
 | **1** | **Messages Sent** | Số Queue-ID gốc gửi đi trong 5 phút | `>= 60` thư | `>= 150` thư |
 | **2** | **Total Recipients** | Tổng số người nhận (deduped theo thư) | `>= 100` người nhận | `>= 200` người nhận *(yêu cầu `Thư >= 10`)* |
 | **3** | **Unique Recipients** | Số người nhận duy nhất sang `>= 5` domain khác | `>= 80` người nhận | `>= 160` người nhận *(yêu cầu `Thư >= 10`)* |
-| **4** | **Failed Rate (%)** | Tỷ lệ thư bị từ chối / hoãn lại (Deferred + Bounced) | `>= 30%` *(tối thiểu 20 người nhận)* | `>= 50%` *(tối thiểu 40 người nhận)* |
+| **4** | **Failed Rate (%)** | Tỷ lệ thư bị từ chối / hoãn lại (`Deferred + Bounced + Expired`) | `>= 30%` *(tối thiểu 20 người nhận)* | `>= 50%` *(tối thiểu 40 người nhận & `Thư >= 10`)* |
 | **5** | **Distinct Source /24s** | Số dải mạng IP /24 gửi thư (kể cả Webmail từ `mailbox.log`) | `>= 3` dải mạng | `>= 5` dải mạng *(tối thiểu 20 thư)* |
 | **6** | **Sender Spoofing** | Xác thực tài khoản A nhưng Header From là domain ngoài | `>= 3` thư | `>= 10` thư |
 | **7** | **Amavis SPAM / RBL** | Amavis gắn cờ `SPAMMY/INFECTED` (`Hits >= 6.0`) | `>= 3` tín hiệu | `>= 10` tín hiệu |
@@ -167,35 +182,59 @@ Sysadmin có thể thực hiện mọi thao tác nhanh bằng một dòng lệnh
 - **Chuyển tiếp thư tự động (Auto-Forward)**: Khi người dùng chuyển tiếp mail ra Gmail và Gmail phản hồi mã lỗi `5.7.1` (do nội dung gốc là spam), hệ thống nhận diện xuất xứ từ Webmail/Local và chỉ gửi `WARNING`, không khóa tài khoản.
 - **Mạng 4G/5G xoay IP liên tục**: Khi người dùng dùng 4G đổi IP liên tục trong cùng dải `/24` của nhà mạng, hệ thống gom chung thành 1 dải mạng duy nhất.
 - **Thư gửi lại (Deferred Retries)**: Postfix thử gửi lại thư cũ từ 30 phút trước sẽ không bị cộng dồn thành spam mới của chu kỳ 5 phút hiện tại.
+- **An toàn với IP NAT văn phòng (`AUTH_AFTER_FAIL`)**: Chỉ ghép lỗi đăng nhập và đăng nhập thành công trên cùng **1 tài khoản cụ thể** (không ghép nhầm theo IP dùng chung của văn phòng), tránh cảnh báo giả khi đồng nghiệp gõ sai mật khẩu trên cùng đường truyền công ty.
 - **Giao thư nội bộ sau Amavis (`postfix/lmtp[`)**: Kiểm soát luồng giao thư nội bộ qua LMTP port 7025 để phát hiện virus lây lan nội bộ, đồng thời bỏ qua 100% thư nhận từ ngoài Internet vào.
 
 ---
 
 ## 6. Cơ Chế Điểm Rủi Ro Tổng Hợp (Composite Risk Score)
 
-Kẻ tấn công tinh vi thường cố tình gửi thư dưới ngưỡng cảnh báo đơn lẻ (ví dụ: mỗi ngưỡng chỉ vi phạm 40-50%). Để ngăn chặn hành vi này, `zimbra-spam-monitor` áp dụng thuật toán chấm điểm rủi ro:
+Kẻ tấn công tinh vi thường cố tình gửi thư ngay dưới ngưỡng cảnh báo đơn lẻ (ví dụ: mỗi chỉ số chỉ đạt 50–90% ngưỡng `WARNING`). Để ngăn chặn hành vi này, `zimbra-spam-monitor` áp dụng thuật toán chấm điểm rủi ro theo tỷ lệ phần trăm từng tín hiệu (chỉ cộng điểm cho các tín hiệu đạt tối thiểu **50%** ngưỡng `WARNING`):
 
-- **Thang điểm**: `0` đến `100`.
+- **Thang điểm**: `0` đến `100` (tối đa `100`).
 - **Ngưỡng hành động**:
-  - `Risk Score >= 60`: Gửi cảnh báo **WARNING** (yêu cầu ít nhất 2 tín hiệu bất thường).
-  - `Risk Score >= 85`: Kích hoạt **CRITICAL & Tự Động Khóa** (yêu cầu ít nhất 3 tín hiệu bất thường và có ít nhất 1 tín hiệu chất lượng cao như Botnet IP, Spoofing hoặc Amavis Spammy).
+  - `Risk Score >= 60`: Gửi cảnh báo **WARNING** (yêu cầu ít nhất **2 tín hiệu** bất thường).
+  - `Risk Score >= 85`: Kích hoạt **CRITICAL & Tự Động Khóa** (yêu cầu ít nhất **3 tín hiệu** bất thường và có ít nhất **1 tín hiệu chất lượng cao**).
 
-### Bảng trọng số tính điểm:
-- Tỷ lệ gửi thất bại (`Failed Rate >= 30%`): +16 điểm.
-- Giả mạo người gửi (`Sender Spoofing >= 2`): +16 điểm.
-- Amavis gắn cờ thư rác (`Amavis Hits >= 6.0`): +16 điểm.
-- Lưu lượng gửi (`Messages >= 40`): +12 điểm.
-- Phân tán IP (`Distinct /24 IPs >= 2`): +13 điểm.
-- Hàng đợi tồn đọng (`Queue >= 30`): +13 điểm.
-- Lịch sử gửi chậm trong 1 giờ (`Hourly Count >= 200`): +14 điểm.
+### Bảng trọng số tính điểm tối đa theo từng tín hiệu:
+- **Nhóm tín hiệu lưu lượng** (tối đa `+15` điểm mỗi tín hiệu):
+  - Số thư gửi (`Messages Sent`): tối đa `+15` điểm.
+  - Tổng người nhận (`Total Recipients`): tối đa `+15` điểm.
+  - Người nhận duy nhất sang `>= 5` domain ngoài (`Unique Recipients`): tối đa `+15` điểm.
+  - Hàng đợi tồn đọng (`Account Queue`): tối đa `+15` điểm.
+- **Nhóm tín hiệu chất lượng cao** *(tính vào điều kiện `>= 1` tín hiệu chất lượng cao cho `CRITICAL`)*:
+  - Tỷ lệ gửi thất bại (`Failed Rate`): tối đa `+20` điểm.
+  - Phân tán dải mạng (`Distinct /24 Source IPs`): tối đa `+20` điểm.
+  - Đăng nhập thành công sau nhiều lần sai mật khẩu (`Auth-After-Fail` từ `audit.log`): `+20` điểm.
+  - Giả mạo người gửi (`Sender Spoofing`): tối đa `+25` điểm.
+  - Tín hiệu spam/mã độc (`Amavis SPAM/INFECTED/BANNED` & RBL rejects): tối đa `+25` điểm.
 
 ---
 
-## 7. Quy Trình Chuẩn Xử Lý Sự Cố (SOP)
+## 7. Checklist Triển Khai Production An Toàn
+
+Để đưa công cụ vào vận hành thực tế không gây gián đoạn người dùng hợp lệ, Sysadmin nên thực hiện theo 4 bước sau:
+
+1. **Chạy chế độ theo dõi (Shadow Mode) trong 24–72 giờ đầu**:
+   - Đặt `AUTO_LOCK_ON_CRITICAL="false"` trong `/etc/zimbra-spam-monitor/config.conf` (hoặc tắt nhanh trong Menu `[4] Unlock & Auto-Lock`) để chỉ nhận cảnh báo và quan sát hành vi gửi mail thực tế (giờ cao điểm, gửi bảng lương, hóa đơn điện tử, hệ thống ERP/newsletter).
+2. **Khai báo sẵn tài khoản gửi bulk & tài khoản nhạy cảm**:
+   - Thêm các tài khoản gửi hợp lệ số lượng lớn vào `/etc/zimbra-spam-monitor/whitelist.conf` theo dạng **Custom Limits** (`marketing@domain.com 500 1000`, `noreply@domain.com 500 1000`) thay vì bỏ qua hoàn toàn.
+   - Thêm tài khoản lãnh đạo/vận hành đặc biệt vào `PROTECTED_ACCOUNTS` trong `config.conf` nếu chỉ muốn cảnh báo mà không tự động khóa.
+3. **Cấu hình và kiểm tra toàn bộ kênh cảnh báo**:
+   - Thiết lập **Telegram** (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`) và/hoặc **Webhook** làm kênh chính để vẫn nhận được cảnh báo ngay cả khi hàng đợi Postfix bị nghẽn.
+   - Nếu bật Email cảnh báo, nên điền thêm SMTP ngoài dự phòng (`SMTP_HOST`, `SMTP_USER`, `SMTP_PASS`) với `EMAIL_DELIVERY_MODE="auto"`.
+   - Chạy kiểm tra lần lượt: `zimbra-spam-monitor --test`, `--status`, `--check-rbl`, `--audit` và đảm bảo kênh Telegram không báo `unconfigured`.
+4. **Bật chế độ tự động bảo vệ**:
+   - Sau 2–3 ngày không ghi nhận cảnh báo giả, bật `AUTO_LOCK_ON_CRITICAL="true"` (giữ mặc định `AUTO_HOLD_QUEUE_ON_CRITICAL="false"` và `MAX_LOCKS_PER_CYCLE=5`).
+   - *Lưu ý mô hình Multi-Server Zimbra*: Nếu máy MTA và máy Mailbox tách riêng, cài gói trên máy **MTA** và điền IP máy Mailbox vào `TRUSTED_SUBMISSION_IPS`. Công cụ sẽ tự động chạy ở chế độ MTA-log-only (không cần `mailbox.log`/`audit.log` trên node MTA).
+
+---
+
+## 8. Quy Trình Chuẩn Xử Lý Sự Cố (SOP)
 
 ### Kịch bản 1: Nhận được thông báo Telegram/Email có tài khoản bị KHÓA (`CRITICAL`)
 
-Khi nhận cảnh báo `[CRITICAL] Compomised Account Locked: user@domain.com`:
+Khi nhận cảnh báo mức `CRITICAL` (ví dụ `[ZIMBRA SPAM CRITICAL]` kèm `Action: LOCKED` cho tài khoản `user@domain.com`):
 
 1. **Kiểm tra trạng thái hệ thống**:
    ```bash
@@ -227,19 +266,19 @@ Nếu phòng Marketing hoặc Nhân sự cần gửi 800 thư thông báo cho kh
 
 ---
 
-### Kịch bản 3: Tích hợp cảnh báo Telegram & Webhook (Teams / Slack / Zalo)
+### Kịch bản 3: Tích hợp cảnh báo Telegram & Webhook (Slack / Discord / Generic JSON)
 
 1. Mở menu cấu hình:
    ```bash
    zimbra-spam-monitor -> Chọn [2] Alerts & Test
    ```
-2. Điền `Telegram Bot Token` và `Telegram Chat ID`.
-3. Bật `Webhook Alerting` và nhập URL Webhook (hỗ trợ định dạng JSON phổ biến của Slack, Microsoft Teams, hoặc các gateway tin nhắn nội bộ).
-4. Chọn `[3] Send Test Alert` để kiểm tra kết nối ngay trên màn hình.
+2. Chọn `[1] Telegram Settings` để bật Telegram và điền `Telegram Bot Token` + `Telegram Chat ID`.
+3. Chọn `[4] Webhook Settings` để bật Webhook, chọn định dạng (`generic` / `slack` / `discord`) và nhập HTTPS Webhook URL (phù hợp Slack, Discord hoặc gateway nội bộ/SIEM).
+4. Chọn `[3] Send Test Alert Now` để kiểm tra kết nối ngay trên màn hình (hoặc chạy `zimbra-spam-monitor --status` để xác nhận kênh hiển thị `true` thay vì `unconfigured`).
 
 ---
 
-## 8. Gỡ Cài Đặt (Uninstall)
+## 9. Gỡ Cài Đặt (Uninstall)
 
 Khi cần gỡ cài đặt hoàn toàn khỏi máy chủ:
 

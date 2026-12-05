@@ -17,11 +17,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### Running Tests
 
 ```bash
-# Run the full 15-stage automated test suite
+# Run the full 16-stage automated test suite
 bash tests/run_test.sh
 ```
 
-The 15 stages cover:
+The 16 stages cover:
 1. Bash syntax (`bash -n`) & static Zero-Server/OS-Mutation safety audit
 2. 100% 7-bit ASCII encoding & `.deb`/`.rpm` `v1.3.2-1` binary structure inspection
 3. Simulated single-server Zimbra environment (`zimbra.log`, `mailbox.log`, `audit.log` + mocks)
@@ -37,7 +37,7 @@ The 15 stages cover:
 13. Self-RBL (`127.255.255.x` query-error guard & state-change alerting), read-only `--audit`, Webhook, JSONL, Outbox retry
 14. Admin `--unlock` (clears rolling history), `--status` dashboard & 24h `server_ip.cache`
 15. Interactive Control Panel (`--text-menu`) & exact whitelist removal
-16. v1.3.2 safety hardening: inbound LMTP spoof DoS immunity, single-msg deferred guard, `MAX_LOCKS_PER_CYCLE` circuit breaker, protected system account shield, office NAT `AUTH_AFTER_FAIL` guard & cron status fix
+16. v1.3.2 safety hardening: inbound LMTP spoof DoS immunity, single-msg deferred guard, `MAX_LOCKS_PER_CYCLE` circuit breaker, protected system account shield, office NAT `AUTH_AFTER_FAIL` guard, cron status fix & `unconfigured` Telegram/Webhook channel reporting
 
 ### Syntax & Packaging
 

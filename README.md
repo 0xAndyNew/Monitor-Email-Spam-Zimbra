@@ -116,18 +116,18 @@ zimbra-spam-monitor
 ```
 
 ### Key Menu Capabilities:
-- **[1] Live Status & Queue**: Real-time table of recent outbound senders, Postfix queue breakdown, and active list of locked accounts (`Locked Accounts: <count> (<list>)`).
-- **[2] Alerts & Test**: Manage Telegram Bot Token, Chat ID, Email alert settings, Webhook integration, and send test alerts.
+- **[1] Live Status & Queue**: Real-time table of recent outbound senders, Postfix queue breakdown, accurate channel readiness (`true` / `unconfigured` / `false`), and active list of locked accounts (`Locked Accounts: <count> (<list>)`).
+- **[2] Alerts & Test**: Manage Telegram Bot Token & Chat ID (`[1]`), Email/SMTP settings (`[2]`), send test alerts (`[3]`), and Webhook settings (`[4]`, `generic`/`slack`/`discord`).
 - **[3] Spam Limits & Schedule**:
-  - `[1..3]` Check interval, lookback window, and alert cooldown.
-  - `[4]` 5-minute message and recipient thresholds.
-  - `[5]` Failed delivery rate percentage.
-  - `[6]` Postfix queue limit per user.
+  - `[1]` Quick Preset (`Strict 50/100` | `Normal 100/200` | `High-Volume 200/400`).
+  - `[2]` Check Schedule (Cron interval `1..30m` or Pause) & `[3]` Repeat Cooldown.
+  - `[4]` 5-minute Email Limit (`WARN_RECIPIENTS` / `CRIT_RECIPIENTS`).
+  - `[5]` Failed delivery rate percentage & `[6]` Postfix queue limit per user.
   - `[7]` Hourly Limit (1h Low-and-Slow message limits).
   - `[8]` Composite Risk Score Engine toggle (`ON`/`OFF`).
 - **[4] Unlock & Auto-Lock**: Toggle auto-lock (`AUTO_LOCK_ON_CRITICAL`), manage auto-hold, and unlock accounts with automatic history clearance.
 - **[5] Whitelist & Limits**: Add/remove full bypass (`marketing@domain.com` or `@domain.com`) or Per-Account Custom Limits (`marketing@domain.com 500 1000`) with automatic deduplication.
-- **[6] Logs, RBL & Audit**: Toggle service status, view live logs, inspect events JSONL, run Self-RBL check, or launch the read-only Zimbra posture audit.
+- **[6] Logs, RBL & Audit**: View recent monitor logs, toggle service status (`ON`/`PAUSED`), run Self-RBL check, or launch the read-only Zimbra posture audit.
 
 ---
 
@@ -150,18 +150,29 @@ zimbra-spam-monitor --audit                     # 100% read-only Zimbra anti-spa
  ZIMBRA SPAM MONITOR v1.3.2 - LIVE SYSTEM STATUS (LAST 5 MINS)
 ==============================================================================
  Zimbra Server   : mail.company.com (103.56.158.99)
- Monitor Status  : ON | Range: 5m | Cooldown: 30m | Auto-Lock: true
+ Monitor Status  : true | Range: 5m | Cooldown: 30m | Auto-Lock: true
  Alert Channels  : TG=true | Mail=true (admin@company.com) | Webhook=false | Outbox=0
  Locked Accounts : 0 (None)
  System Outbound : 12 emails (Sent: 12 | Deferred: 0 | Bounced: 0)
  Postfix Queue   : 0 emails (Active: 0 | Deferred: 0 | Hold: 0)
 ------------------------------------------------------------------------------
- Sender Account             | Sent  | Rcpts (Deliv) | Fail (%) | Queue | Risk
+ SENDER (5m)                | MSGS  | RCPTS (UNIQ)  | FAIL%  | IPs | SPAM/SPOOF
 ------------------------------------------------------------------------------
- user1@company.com          | 5     | 5 (5)         | 0%       | 0     | 0
- user2@company.com          | 7     | 7 (7)         | 0%       | 0     | 0
+ user1@company.com          | 5     | 5 (5)         | 0.0%   | 1   | 0 / 0
+ user2@company.com          | 7     | 7 (7)         | 0.0%   | 1   | 0 / 0
+------------------------------------------------------------------------------
+ SENDERS IN POSTFIX QUEUE         | LIVE (HOLD)  | STATUS / REASON
+------------------------------------------------------------------------------
+ (Mail queue is clean)
 ==============================================================================
 ```
+*(Note: If Telegram or Webhook is enabled without credentials/URL configured yet, `--status` and `--audit` display `unconfigured` instead of `true`.)*
+
+### Production Rollout Recommendations:
+1. **Shadow Mode (first 24-72h)**: Set `AUTO_LOCK_ON_CRITICAL="false"` initially to observe legitimate business traffic peaks (payroll, ERP, newsletters) before enabling auto-lock.
+2. **Pre-configure Whitelist & Protected Accounts**: Add bulk senders as Per-Account Custom Limits in `/etc/zimbra-spam-monitor/whitelist.conf` (e.g. `marketing@company.com 500 1000`) and list VIP/critical accounts in `PROTECTED_ACCOUNTS` (alert only).
+3. **Verify Alert Channels**: Configure Telegram and/or Webhook (independent of local Postfix queue) plus optional external fallback SMTP, then verify with `--test`, `--status`, `--check-rbl`, and `--audit`.
+4. **Multi-Server Zimbra Note**: On split MTA + Mailbox deployments, install on the **MTA** node and set `TRUSTED_SUBMISSION_IPS` to the Mailbox node IP (runs cleanly in MTA-log-only mode when `mailbox.log`/`audit.log` are absent).
 
 ---
 
