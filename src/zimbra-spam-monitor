@@ -3031,11 +3031,27 @@ run_security_audit() {
         echo " [INFO  +0] Per-account auth cache flush on lock is DISABLED."
     fi
 
-    if [[ "$TELEGRAM_ENABLED" == "true" && -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || [[ "$EMAIL_ENABLED" == "true" ]]; then
+    local tg_audit_st="false" wh_audit_st="false"
+    if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
+        if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
+            tg_audit_st="true"
+        else
+            tg_audit_st="unconfigured"
+        fi
+    fi
+    if [[ "$WEBHOOK_ENABLED" == "true" ]]; then
+        if [[ -n "$WEBHOOK_URL" ]]; then
+            wh_audit_st="true"
+        else
+            wh_audit_st="unconfigured"
+        fi
+    fi
+
+    if [[ "$tg_audit_st" == "true" ]] || [[ "$EMAIL_ENABLED" == "true" ]] || [[ "$wh_audit_st" == "true" ]]; then
         score=$(( score + 10 ))
-        echo " [PASS +10] Alert delivery channels configured (TG: ${TELEGRAM_ENABLED} | Mail: ${EMAIL_ENABLED} | Webhook: ${WEBHOOK_ENABLED})"
+        echo " [PASS +10] Alert delivery channels configured (TG: ${tg_audit_st} | Mail: ${EMAIL_ENABLED} | Webhook: ${wh_audit_st})"
     else
-        echo " [WARN  +0] No alert channel is fully configured."
+        echo " [WARN  +0] No alert channel is fully configured (TG: ${tg_audit_st} | Mail: ${EMAIL_ENABLED} | Webhook: ${wh_audit_st})."
     fi
 
     if [[ -r "$ZIMBRA_MAILBOX_LOG_FILE" && -r "$ZIMBRA_AUDIT_LOG_FILE" ]]; then
@@ -3946,12 +3962,28 @@ show_status() {
         (( locked_cnt > 4 )) && locked_preview="${locked_preview} (+$(( locked_cnt - 4 )) more)"
     fi
 
+    local tg_stat="false" wh_stat="false"
+    if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
+        if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
+            tg_stat="true"
+        else
+            tg_stat="unconfigured"
+        fi
+    fi
+    if [[ "$WEBHOOK_ENABLED" == "true" ]]; then
+        if [[ -n "$WEBHOOK_URL" ]]; then
+            wh_stat="true"
+        else
+            wh_stat="unconfigured"
+        fi
+    fi
+
     echo "=============================================================================="
     echo " ZIMBRA SPAM MONITOR v${VERSION} - LIVE SYSTEM STATUS (LAST ${LOOKBACK_MINUTES} MINS)"
     echo "=============================================================================="
     echo " Zimbra Server   : $(get_server_hostname) ($(get_server_ip))"
     echo " Monitor Status  : ${MONITOR_ENABLED} | Range: ${LOOKBACK_MINUTES}m | Cooldown: ${ALERT_COOLDOWN_MINUTES}m | Auto-Lock: ${AUTO_LOCK_ON_CRITICAL}"
-    echo " Alert Channels  : TG=${TELEGRAM_ENABLED} | Mail=${EMAIL_ENABLED} (${RESOLVED_EMAIL_TO}) | Webhook=${WEBHOOK_ENABLED} | Outbox=${outbox_cnt}"
+    echo " Alert Channels  : TG=${tg_stat} | Mail=${EMAIL_ENABLED} (${RESOLVED_EMAIL_TO}) | Webhook=${wh_stat} | Outbox=${outbox_cnt}"
     echo " Locked Accounts : ${locked_cnt} (${locked_preview})"
     echo " System Outbound : ${sys_tot} emails (Sent: ${sys_snt} | Deferred: ${sys_def} | Bounced: ${sys_bnc})"
     echo " Postfix Queue   : ${total_queue} emails (Active: ${active_queue} | Deferred: ${def_queue} | Hold: ${hold_queue})"
@@ -4967,7 +4999,7 @@ run_interactive_menu() {
         cron_badge=$(get_current_cron_interval)
 
         local tg_badge="ON"
-        [[ "$TELEGRAM_ENABLED" != "true" || -z "$TELEGRAM_BOT_TOKEN" ]] && tg_badge="OFF"
+        [[ "$TELEGRAM_ENABLED" != "true" || -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]] && tg_badge="OFF"
         local em_badge="ON"
         [[ "$EMAIL_ENABLED" != "true" ]] && em_badge="OFF"
 

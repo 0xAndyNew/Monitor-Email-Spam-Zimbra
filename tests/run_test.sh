@@ -1153,7 +1153,22 @@ if echo "$CRON_MENU_OUT" | grep -q "Check: Paused"; then
     echo " -> [FAIL] Default cron.d file falsely displayed 'Check: Paused'!"
     exit 1
 fi
-echo " -> [PASS] Inbound DoS immunity, 1-msg deferred guard, lock cap, system shield, NAT guard & cron status verified."
+
+# Verify 16g: --status and --audit report unconfigured TG/Webhook accurately when credentials/URL are empty
+UNCFG_CFG="$TEST_TMP/uncfg.conf"
+cp "$FAKE_CFG" "$UNCFG_CFG"
+sed -i 's|^TELEGRAM_ENABLED=.*|TELEGRAM_ENABLED="true"|; s|^TELEGRAM_BOT_TOKEN=.*|TELEGRAM_BOT_TOKEN=""|; s|^TELEGRAM_CHAT_ID=.*|TELEGRAM_CHAT_ID=""|; s|^WEBHOOK_ENABLED=.*|WEBHOOK_ENABLED="true"|; s|^WEBHOOK_URL=.*|WEBHOOK_URL=""|' "$UNCFG_CFG"
+UNCFG_STATUS=$(ZSM_CONFIG_FILE="$UNCFG_CFG" ZSM_NOW_EPOCH="$S16_T" ZSM_POSTQUEUE_CMD="$EMPTY_PQ" \
+    ZSM_DIG_CMD="$MOCK_DIG" ZSM_HOSTNAME_CMD="$MOCK_HOSTNAME" ZSM_HOSTNAME="mail.company.com" \
+    bash "$MONITOR_BIN" --status)
+echo "$UNCFG_STATUS" | grep -q "TG=unconfigured"
+echo "$UNCFG_STATUS" | grep -q "Webhook=unconfigured"
+UNCFG_AUDIT=$(ZSM_CONFIG_FILE="$UNCFG_CFG" ZSM_DIG_CMD="$MOCK_DIG" ZSM_POSTCONF_CMD="$MOCK_POSTCONF" \
+    ZSM_HOSTNAME_CMD="$MOCK_HOSTNAME" ZSM_HOSTNAME="mail.company.com" \
+    bash "$MONITOR_BIN" --audit)
+echo "$UNCFG_AUDIT" | grep -q "TG: unconfigured"
+echo "$UNCFG_AUDIT" | grep -q "Webhook: unconfigured"
+echo " -> [PASS] Inbound DoS immunity, 1-msg deferred guard, lock cap, system shield, NAT guard, cron & channel status verified."
 
 echo ""
 echo "======================================================================"
