@@ -1,11 +1,11 @@
 Name:           zimbra-spam-monitor
-Version:        1.3.2
+Version:        1.3.3
 Release:        1
 Summary:        Zimbra Outbound Email Spam Monitor & Alert System (Telegram + Email + Webhook)
 License:        MIT
 Group:          System Environment/Daemons
 BuildArch:      noarch
-Requires:       bash, gawk, curl, crontabs
+Requires:       bash, gawk, curl, cronie, util-linux, bind-utils
 
 %description
 Ultra-lightweight multi-signal and multi-window outbound spam detection and alerting
@@ -34,7 +34,7 @@ mkdir -p /var/lib/zimbra-spam-monitor
 touch /var/log/zimbra-spam-monitor.log
 chmod 0640 /var/log/zimbra-spam-monitor.log
 echo "======================================================================"
-echo " [OK] Installed successfully: zimbra-spam-monitor v1.3.2"
+echo " [OK] Installed successfully: zimbra-spam-monitor v1.3.3"
 echo " -> Run the command below to open the Interactive Control Panel:"
 echo "      zimbra-spam-monitor"
 echo "======================================================================"

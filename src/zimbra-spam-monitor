@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # ZIMBRA OUTBOUND SPAM MONITOR & ALERT SYSTEM (zimbra-spam-monitor)
-# Version: 1.3.2
+# Version: 1.3.3
 # Supported OS: RHEL / CentOS / Rocky / AlmaLinux (.rpm) & Ubuntu / Debian (.deb)
 #
 # Safety Guarantee:
@@ -10,7 +10,7 @@
 # - Only writes to its own config/state/log files and locks confirmed CRITICAL
 #   compromised accounts (with optional per-account cache flush & queue hold).
 #
-# Key Capabilities (v1.3.2):
+# Key Capabilities (v1.3.3):
 # 1. Ultra-low CPU/RAM engine: Early timestamp pruning, per-second mktime() cache,
 #    C-speed grep pre-filter for mailbox/audit logs, single-pass whitelist load,
 #    24h Server IP & LDAP Multi-Domain cache (zero periodic JVM), self nice/ionice.
@@ -30,10 +30,10 @@
 #    - Self-RBL blacklist monitor, Monitor Health Check, & Read-Only --audit
 # ==============================================================================
 
-set -u
+set -u -o pipefail
 export LC_COLLATE=C LC_NUMERIC=C
 
-VERSION="1.3.2"
+VERSION="1.3.3"
 DEFAULT_CONFIG_FILE="/etc/zimbra-spam-monitor/config.conf"
 CONFIG_FILE="${ZSM_CONFIG_FILE:-$DEFAULT_CONFIG_FILE}"
 CRON_FILE="${ZSM_CRON_FILE:-/etc/cron.d/zimbra-spam-monitor}"
@@ -114,7 +114,7 @@ WARN_RISK_SCORE=60
 CRIT_RISK_SCORE=85
 
 # Auto-remediation (strictly single-account scope)
-AUTO_LOCK_ON_CRITICAL="true"
+AUTO_LOCK_ON_CRITICAL="false"
 FLUSH_CACHE_ON_LOCK="true"
 LOCK_RELOCK_GRACE_SECONDS=120
 AUTO_HOLD_QUEUE_ON_CRITICAL="false"
@@ -245,7 +245,7 @@ run_with_timeout() {
     local secs="$1"
     shift
     if command -v timeout >/dev/null 2>&1 && [[ "$secs" =~ ^[0-9]+$ ]] && (( secs > 0 )); then
-        timeout "$secs" "$@"
+        timeout -k 5 "$secs" "$@"
     else
         "$@"
     fi
@@ -275,28 +275,111 @@ curl_cfg_escape() {
     printf '%s' "$s"
 }
 
+# Only accept one named setting per line. A failed command in the middle
+# of a sourced file would otherwise be masked by the last assignment.
+check_config_lines() {
+    local line line_no=0
+    local assignment="^[[:space:]]*([A-Z][A-Z0-9_]*)=(\"([^\"\\\\]|\\\\.)*\"|'[^']*'|[^[:space:]\\\"';|&<>]*)($|[[:space:]]+(#.*)?$)"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line_no=$(( line_no + 1 ))
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        if ! [[ "$line" =~ $assignment ]] || ! declare -p "${BASH_REMATCH[1]}" >/dev/null 2>&1; then
+            printf 'Error: Expected a known KEY=value setting at %s:%s\n' "$CONFIG_FILE" "$line_no" >&2
+            return 1
+        fi
+    done < "$1"
+}
+
 load_config() {
-    if [[ -f "$CONFIG_FILE" ]]; then
-        local tmp_cfg
-        tmp_cfg=$(make_safe_tmp "zsm_cfg")
-        tr -d '\r' < "$CONFIG_FILE" > "$tmp_cfg"
-        # shellcheck disable=SC1090
-        source "$tmp_cfg"
-        rm -f "$tmp_cfg"
+    local tmp_cfg
+    if [[ ! -r "$CONFIG_FILE" ]]; then
+        printf 'Error: Monitor configuration is missing or unreadable: %s\n' "$CONFIG_FILE" >&2
+        return 1
     fi
+    tmp_cfg=$(make_safe_tmp "zsm_cfg") || return 1
+    if ! tr -d '\r' < "$CONFIG_FILE" > "$tmp_cfg" || ! check_config_lines "$tmp_cfg" || ! bash -n "$tmp_cfg"; then
+        rm -f "$tmp_cfg"
+        printf 'Error: Invalid monitor configuration: %s\n' "$CONFIG_FILE" >&2
+        return 1
+    fi
+    # The configuration is a root-managed Bash file.
+    # shellcheck disable=SC1090
+    if ! source "$tmp_cfg"; then
+        rm -f "$tmp_cfg"
+        printf 'Error: Could not load monitor configuration: %s\n' "$CONFIG_FILE" >&2
+        return 1
+    fi
+    rm -f "$tmp_cfg"
+    validate_config || return 1
+
     if [[ -n "$ZSM_MAILBOX_LOG_FILE" ]]; then
         ZIMBRA_MAILBOX_LOG_FILE="$ZSM_MAILBOX_LOG_FILE"
     fi
     if [[ -n "$ZSM_AUDIT_LOG_FILE" ]]; then
         ZIMBRA_AUDIT_LOG_FILE="$ZSM_AUDIT_LOG_FILE"
     fi
-    mkdir -p "$STATE_DIR" 2>/dev/null || true
-    local log_dir
-    log_dir=$(dirname "$MONITOR_LOG_FILE")
-    mkdir -p "$log_dir" 2>/dev/null || true
+    mkdir -p "$STATE_DIR" "$(dirname "$MONITOR_LOG_FILE")" || return 1
     if [[ "$JSON_LOG_ENABLED" == "true" && -n "$JSON_LOG_FILE" ]]; then
-        mkdir -p "$(dirname "$JSON_LOG_FILE")" 2>/dev/null || true
+        mkdir -p "$(dirname "$JSON_LOG_FILE")" || return 1
     fi
+}
+
+validate_config() {
+    local key value bad=""
+    for key in MONITOR_ENABLED AUTO_LOCK_ON_CRITICAL AUTO_HOLD_QUEUE_ON_CRITICAL FLUSH_CACHE_ON_LOCK \
+        AUTO_DISCOVER_ZIMBRA_DOMAINS COUNT_INTERNAL_TO_INTERNAL HEALTH_CHECK_ENABLED RISK_SCORE_ENABLED \
+        TELEGRAM_ENABLED EMAIL_ENABLED WEBHOOK_ENABLED SMTP_TLS RBL_CHECK_ENABLED JSON_LOG_ENABLED DAILY_SUMMARY_ENABLED; do
+        value="${!key}"
+        [[ "$value" == true || "$value" == false ]] || bad="$key"
+    done
+    for key in LOG_TAIL_LINES LOG_MAX_TAIL_LINES AUX_LOG_TAIL_LINES LOOKBACK_MINUTES \
+        WARN_MESSAGES_SENT CRIT_MESSAGES_SENT WARN_RECIPIENTS CRIT_RECIPIENTS CRIT_MIN_MESSAGES_FOR_BULK \
+        WARN_UNIQUE_RECIPIENTS CRIT_UNIQUE_RECIPIENTS MIN_EXTERNAL_DOMAINS_FOR_UNIQUE \
+        MIN_RECIPIENTS_FOR_FAIL_RATE CRIT_MIN_RECIPIENTS_FOR_FAIL_RATE WARN_FAILED_RATE_PCT CRIT_FAILED_RATE_PCT \
+        WARN_SOURCE_IPS WARN_MIN_MESSAGES_FOR_IPS CRIT_SOURCE_IPS CRIT_MIN_MESSAGES_FOR_IPS \
+        WARN_SPOOF_COUNT CRIT_SPOOF_COUNT WARN_SPAM_SIGNALS CRIT_SPAM_SIGNALS \
+        WARN_QUEUE_PER_USER CRIT_QUEUE_PER_USER WARN_TOTAL_QUEUE WARN_HOURLY_MESSAGES CRIT_HOURLY_MESSAGES \
+        WARN_HOURLY_RECIPIENTS CRIT_HOURLY_RECIPIENTS WARN_DAILY_MESSAGES WARN_DAILY_RECIPIENTS \
+        WARN_AUTH_FAIL_PER_IP AUTH_FAIL_BEFORE_SUCCESS_MIN WARN_PICKUP_EXTERNAL_MESSAGES \
+        WARN_RISK_SCORE CRIT_RISK_SCORE ZMPROV_TIMEOUT_SECONDS POSTQUEUE_TIMEOUT_SECONDS \
+        RBL_CHECK_INTERVAL_MINUTES LOG_STALE_MINUTES SMTP_PORT; do
+        value="${!key}"
+        [[ "$value" =~ ^[1-9][0-9]{0,8}$ ]] || bad="$key"
+    done
+    for key in ALERT_COOLDOWN_MINUTES MAX_ALERTS_PER_CYCLE AUTH_ALERT_COOLDOWN_MINUTES \
+        LOCK_RELOCK_GRACE_SECONDS MAX_LOCKS_PER_CYCLE HEALTH_ALERT_COOLDOWN_MINUTES; do
+        value="${!key}"
+        [[ "$value" =~ ^(0|[1-9][0-9]{0,8})$ ]] || bad="$key"
+    done
+    [[ "$AMAVIS_SPAM_SCORE_THRESHOLD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || bad="AMAVIS_SPAM_SCORE_THRESHOLD"
+    [[ -z "$bad" ]] && (( LOOKBACK_MINUTES > 60 || CRIT_FAILED_RATE_PCT > 100 || WARN_FAILED_RATE_PCT > 100 || \
+        CRIT_RISK_SCORE > 100 || WARN_RISK_SCORE > 100 || SMTP_PORT > 65535 )) && bad="numeric threshold out of range"
+    [[ "$SOURCE_IP_COUNT_MODE" =~ ^(subnet|exact)$ ]] || bad="SOURCE_IP_COUNT_MODE"
+    [[ "$EMAIL_DELIVERY_MODE" =~ ^(auto|local|smtp)$ ]] || bad="EMAIL_DELIVERY_MODE"
+    [[ "$WEBHOOK_FORMAT" =~ ^(generic|slack|discord)$ ]] || bad="WEBHOOK_FORMAT"
+    [[ "$DAILY_SUMMARY_HOUR" =~ ^([01][0-9]|2[0-3])$ ]] || bad="DAILY_SUMMARY_HOUR"
+    local -a protected_entries=()
+    read -r -a protected_entries <<< "${PROTECTED_ACCOUNTS//,/ }"
+    for value in "${protected_entries[@]}"; do
+        is_valid_email_account "${value/#@/domain@}" || bad="PROTECTED_ACCOUNTS"
+    done
+    if [[ -z "$bad" ]]; then
+        local warning critical
+        for key in MESSAGES_SENT RECIPIENTS UNIQUE_RECIPIENTS FAILED_RATE_PCT SOURCE_IPS SPOOF_COUNT \
+            SPAM_SIGNALS QUEUE_PER_USER HOURLY_MESSAGES HOURLY_RECIPIENTS RISK_SCORE; do
+            warning="WARN_$key"
+            critical="CRIT_$key"
+            if (( ${!warning} >= ${!critical} )); then
+                bad="$warning must be less than $critical"
+                break
+            fi
+        done
+    fi
+    if [[ -n "$bad" ]]; then
+        printf 'Error: Invalid monitor setting (%s) in %s\n' "$bad" "$CONFIG_FILE" >&2
+        return 1
+    fi
+    return 0
 }
 
 ensure_config_file_exists() {
@@ -406,7 +489,7 @@ EOF
 update_cfg_var() {
     local key="$1"
     local raw_val="$2"
-    ensure_config_file_exists
+    ensure_config_file_exists || return 1
 
     # Strip CR/LF and escape \, ", $, and ` for safe double-quoted Bash assignment
     local esc_val="$raw_val"
@@ -418,16 +501,14 @@ update_cfg_var() {
     esc_val="${esc_val//\`/\\\`}"
 
     local tmp_out
-    tmp_out=$(make_safe_tmp "zsm_cfgw")
+    tmp_out=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
     ZSM_CFG_KEY="$key" ZSM_CFG_VAL="$esc_val" awk '
         BEGIN {
             k = ENVIRON["ZSM_CFG_KEY"]
             v = ENVIRON["ZSM_CFG_VAL"]
             updated = 0
-            prefix = k "="
-            plen = length(prefix)
         }
-        substr($0, 1, plen) == prefix {
+        $0 ~ ("^[[:space:]]*" k "=") {
             if (!updated) {
                 print k "=\"" v "\""
                 updated = 1
@@ -440,39 +521,55 @@ update_cfg_var() {
                 print k "=\"" v "\""
             }
         }
-    ' "$CONFIG_FILE" > "$tmp_out"
-    cat "$tmp_out" > "$CONFIG_FILE"
-    rm -f "$tmp_out"
+    ' "$CONFIG_FILE" > "$tmp_out" && commit_config_update "$tmp_out"
+}
+
+commit_config_update() {
+    local candidate="$1"
+    if ! ( CONFIG_FILE="$candidate"; load_config ) ||
+        ! chmod --reference="$CONFIG_FILE" "$candidate" ||
+        ! mv -f "$candidate" "$CONFIG_FILE"; then
+        rm -f "$candidate"
+        return 1
+    fi
     load_config
 }
 
+# Write a whole preset or WARN/CRIT pair in one validated rename.
 update_cfg_num() {
-    local key="$1"
-    local val="$2"
-    [[ ! "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && return 1
-    ensure_config_file_exists
-
-    local tmp_out
-    tmp_out=$(make_safe_tmp "zsm_cfgn")
-    awk -v k="$key" -v v="$val" '
-        BEGIN { updated = 0; prefix = k "="; plen = length(prefix) }
-        substr($0, 1, plen) == prefix {
-            if (!updated) {
-                print k "=" v
-                updated = 1
-            }
-            next
-        }
-        { print }
-        END {
-            if (!updated) {
-                print k "=" v
+    local tmp_out key value
+    local -a changes=()
+    (( $# > 0 && $# % 2 == 0 )) || return 1
+    while (( $# )); do
+        key="$1"
+        value="$2"
+        [[ "$key" =~ ^[A-Z][A-Z0-9_]*$ && "$value" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 1
+        changes+=("$key=$value")
+        shift 2
+    done
+    ensure_config_file_exists || return 1
+    tmp_out=$(mktemp "${CONFIG_FILE}.XXXXXX") || return 1
+    if ! awk -F= '
+        BEGIN {
+            for (i=1; i<ARGC-1; i++) {
+                split(ARGV[i], kv, "=")
+                patch[kv[1]] = ARGV[i]
+                delete ARGV[i]
             }
         }
-    ' "$CONFIG_FILE" > "$tmp_out"
-    cat "$tmp_out" > "$CONFIG_FILE"
-    rm -f "$tmp_out"
-    load_config
+        {
+            key = $1
+            sub(/^[[:space:]]+/, "", key)
+            if (key in patch) {
+                if (!written[key]++) print patch[key]
+            } else print
+        }
+        END { for (key in patch) if (!written[key]) print patch[key] }
+    ' "${changes[@]}" "$CONFIG_FILE" > "$tmp_out"; then
+        rm -f "$tmp_out"
+        return 1
+    fi
+    commit_config_update "$tmp_out"
 }
 
 log_msg() {
@@ -538,7 +635,10 @@ get_server_hostname() {
 }
 
 is_valid_ipv4() {
-    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]
+    [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local a b c d
+    IFS=. read -r a b c d <<< "$1"
+    (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 ))
 }
 
 is_private_ipv4() {
@@ -634,7 +734,7 @@ get_server_ip() {
     local ip_cache_file="$STATE_DIR/server_ip.cache"
     if [[ -f "$ip_cache_file" ]]; then
         local c_key c_ip c_ts
-        IFS='|' read -r c_key c_ip c_ts < "$ip_cache_file" 2>/dev/null || true
+        IFS='|' read -r c_ts c_ip c_key < "$ip_cache_file" 2>/dev/null || true
         if [[ "$c_key" == "$cache_key" ]] && is_valid_ipv4 "$c_ip" && [[ "$c_ts" =~ ^[0-9]+$ ]] && (( now_ts >= c_ts && now_ts - c_ts < 86400 )); then
             echo "$c_ip"
             return
@@ -670,7 +770,11 @@ get_server_ip() {
 
     if is_valid_ipv4 "$ip" && [[ "$ip" != "127.0.0.1" ]]; then
         mkdir -p "$STATE_DIR" 2>/dev/null || true
-        printf '%s|%s|%s\n' "$cache_key" "$ip" "$now_ts" > "$ip_cache_file" 2>/dev/null || true
+        local tmp_cache
+        if tmp_cache=$(mktemp "${ip_cache_file}.XXXXXX"); then
+            printf '%s|%s|%s\n' "$now_ts" "$ip" "$cache_key" > "$tmp_cache" &&
+                mv -f "$tmp_cache" "$ip_cache_file" || rm -f "$tmp_cache"
+        fi
     fi
 
     echo "$ip"
@@ -848,7 +952,8 @@ find_awk_bin() {
     if command -v gawk >/dev/null 2>&1; then
         echo "gawk"
     else
-        echo "awk"
+        printf 'Error: GNU Awk (gawk) is required.\n' >&2
+        return 1
     fi
 }
 
@@ -860,42 +965,50 @@ find_awk_bin() {
 #   user@domain.com 500 1000        -> Custom WARN/CRIT recipient limits
 #   @domain.com 300 600             -> Custom domain WARN/CRIT recipient limits
 # ==============================================================================
+parse_whitelist_entry() {
+    local line="${1%%#*}" extra
+    line="${line//$'\r'/}"
+    line="${line//:/ }"
+    line="${line//\// }"
+    read -r wl_key wl_warn wl_crit extra <<< "$line"
+    wl_key="${wl_key,,}"
+    [[ -n "$wl_key" ]] || return 2
+    is_valid_email_account "${wl_key/#@/domain@}" && [[ -z "$extra" ]] || return 1
+    [[ -z "$wl_warn" && -z "$wl_crit" ]] && return 0
+    [[ "$wl_warn" =~ ^[1-9][0-9]{0,8}$ && "$wl_crit" =~ ^[1-9][0-9]{0,8}$ ]] &&
+        (( wl_warn < wl_crit ))
+}
+
 load_whitelist_cache() {
     _WL_BYPASS_EMAIL=()
     _WL_BYPASS_DOMAIN=()
     _WL_LIMIT_EMAIL=()
     _WL_LIMIT_DOMAIN=()
     _WL_LOADED=1
-    [[ ! -f "$WHITELIST_FILE" ]] && return 0
+    [[ ! -e "$WHITELIST_FILE" && ! -L "$WHITELIST_FILE" ]] && return 0
+    if [[ ! -f "$WHITELIST_FILE" || ! -r "$WHITELIST_FILE" ]]; then
+        log_msg "ERROR" "Cannot read whitelist file: $WHITELIST_FILE"
+        return 1
+    fi
 
-    local raw_line line key w_lim c_lim
+    local raw_line wl_key wl_warn wl_crit rc line_no=0
     while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-        line="${raw_line%%#*}"
-        line="${line//$'\r'/}"
-        # Trim leading/trailing whitespace using pure Bash (zero forks)
-        line="${line#"${line%%[![:space:]]*}"}"
-        line="${line%"${line##*[![:space:]]}"}"
-        [[ -z "$line" ]] && continue
-
-        # Normalize "email:500/1000" or "email 500 1000"
-        line="${line//:/ }"
-        line="${line//\// }"
-        read -r key w_lim c_lim _ <<< "$line"
-        key="${key,,}"
-        [[ -z "$key" ]] && continue
-
-        if [[ -n "$w_lim" && -n "$c_lim" && "$w_lim" =~ ^[0-9]+$ && "$c_lim" =~ ^[0-9]+$ ]]; then
-            if [[ "$key" == @* ]]; then
-                _WL_LIMIT_DOMAIN["$key"]="${w_lim}|${c_lim}"
-            else
-                _WL_LIMIT_EMAIL["$key"]="${w_lim}|${c_lim}"
-            fi
+        line_no=$(( line_no + 1 ))
+        rc=0
+        parse_whitelist_entry "$raw_line" || rc=$?
+        (( rc == 2 )) && continue
+        if (( rc != 0 )); then
+            log_msg "ERROR" "Invalid whitelist entry at ${WHITELIST_FILE}:${line_no}; skipping automatic scan"
+            return 1
+        fi
+        if [[ -n "$wl_warn" && "$wl_key" == @* ]]; then
+            _WL_LIMIT_DOMAIN["$wl_key"]="${wl_warn}|${wl_crit}"
+        elif [[ -n "$wl_warn" ]]; then
+            _WL_LIMIT_EMAIL["$wl_key"]="${wl_warn}|${wl_crit}"
+        elif [[ "$wl_key" == @* ]]; then
+            _WL_BYPASS_DOMAIN["$wl_key"]=1
         else
-            if [[ "$key" == @* ]]; then
-                _WL_BYPASS_DOMAIN["$key"]=1
-            else
-                _WL_BYPASS_EMAIL["$key"]=1
-            fi
+            _WL_BYPASS_EMAIL["$wl_key"]=1
         fi
     done < "$WHITELIST_FILE"
 }
@@ -1015,8 +1128,8 @@ remove_locked_account_record() {
     local sender="${1,,}"
     local locked_file="$STATE_DIR/locked_accounts.db"
     [[ ! -f "$locked_file" ]] && return 0
-    awk -F'|' -v s="$sender" 'tolower($1) != s' "$locked_file" > "${locked_file}.tmp" 2>/dev/null || true
-    mv -f "${locked_file}.tmp" "$locked_file"
+    awk -F'|' -v s="$sender" 'tolower($1) != s' "$locked_file" > "${locked_file}.tmp" &&
+        mv -f "${locked_file}.tmp" "$locked_file"
 }
 
 record_locked_account() {
@@ -1038,11 +1151,15 @@ record_unlock_cutoff() {
     local cutoff_file="$STATE_DIR/unlock_cutoff.db"
     local now_ts="${ZSM_NOW_EPOCH:-$(date +%s)}"
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    if [[ -f "$cutoff_file" ]]; then
-        awk -F'|' -v s="$sender" 'tolower($1) != s' "$cutoff_file" > "${cutoff_file}.tmp" 2>/dev/null || true
-        mv -f "${cutoff_file}.tmp" "$cutoff_file"
+    local input="/dev/null" tmp
+    [[ ! -f "$cutoff_file" ]] || input="$cutoff_file"
+    tmp=$(mktemp "${cutoff_file}.XXXXXX") || return 1
+    if ! awk -F'|' -v s="$sender" 'tolower($1) != s' "$input" > "$tmp" ||
+        ! printf '%s|%s\n' "$sender" "$now_ts" >> "$tmp" ||
+        ! mv -f "$tmp" "$cutoff_file"; then
+        rm -f "$tmp"
+        return 1
     fi
-    printf '%s|%s\n' "$sender" "$now_ts" >> "$cutoff_file"
 }
 
 was_recently_unlocked() {
@@ -1060,20 +1177,20 @@ clear_rolling_history_for_user() {
     local sender="${1,,}"
     local hist_file="$STATE_DIR/rolling_history.db"
     [[ ! -f "$hist_file" ]] && return 0
-    awk -F'|' -v s="$sender" 'tolower($2) != s' "$hist_file" > "${hist_file}.tmp" 2>/dev/null || true
-    mv -f "${hist_file}.tmp" "$hist_file"
+    awk -F'|' -v s="$sender" 'tolower($2) != s' "$hist_file" > "${hist_file}.tmp" &&
+        mv -f "${hist_file}.tmp" "$hist_file"
 }
 
 clear_alert_state() {
     local sender="${1,,}"
     local state_file="$STATE_DIR/cooldown.db"
     if [[ -f "$state_file" ]]; then
-        awk -F'|' -v s="$sender" 'tolower($1) != s && tolower($1) != ("^" s)' "$state_file" > "${state_file}.tmp" 2>/dev/null || true
-        mv -f "${state_file}.tmp" "$state_file"
+        awk -F'|' -v s="$sender" 'tolower($1) != s && tolower($1) != ("^" s)' "$state_file" > "${state_file}.tmp" &&
+            mv -f "${state_file}.tmp" "$state_file" || return 1
     fi
-    remove_locked_account_record "$sender"
+    record_unlock_cutoff "$sender" || return 1
+    remove_locked_account_record "$sender" || return 1
     clear_rolling_history_for_user "$sender"
-    record_unlock_cutoff "$sender"
 }
 
 # Merge per-5m-submission-bucket stats into rolling_history.db using max(old, new)
@@ -1086,16 +1203,21 @@ update_and_summarize_rolling_history() {
     local unlock_file="$STATE_DIR/unlock_cutoff.db"
     local now_ts="${ZSM_NOW_EPOCH:-$(date +%s)}"
     local awk_bin
-    awk_bin=$(find_awk_bin)
+    awk_bin=$(find_awk_bin) || return 1
 
     : > "$out_summary"
     mkdir -p "$STATE_DIR" 2>/dev/null || true
-    [[ ! -f "$hist_file" ]] && : > "$hist_file"
+    local prior_history="$hist_file"
+    [[ ! -f "$hist_file" ]] && prior_history="/dev/null"
 
     local tmp_new_hist
-    tmp_new_hist=$(make_safe_tmp "zsm_rhist")
+    if [[ "$read_only" == "true" ]]; then
+        tmp_new_hist=$(make_safe_tmp "zsm_rhist") || return 1
+    else
+        tmp_new_hist=$(mktemp "${hist_file}.XXXXXX") || return 1
+    fi
 
-    "$awk_bin" -F'|' \
+    if ! "$awk_bin" -F'|' \
         -v now_ts="$now_ts" \
         -v unlock_file="$unlock_file" \
         -v hist_out="$tmp_new_hist" '
@@ -1115,12 +1237,13 @@ update_and_summarize_rolling_history() {
         s = tolower($2)
         m = $3 + 0
         r = $4 + 0
-        if (s == "" || b < cut_24h || b > now_ts + 300) next
+        if (s == "" || b + 300 <= cut_24h || b > now_ts) next
         if ((s in ut) && (b + 300) <= ut[s]) next
-        if (FILENAME == ARGV[1] && (s in ut) && b <= ut[s]) next
         key = b "|" s
         if (!(key in bm) || m > bm[key]) bm[key] = m
         if (!(key in br) || r > br[key]) br[key] = r
+        if ($5+0 > vm[key]) vm[key] = $5+0
+        if ($6+0 > vr[key]) vr[key] = $6+0
         b_seen[key] = 1
     }
     END {
@@ -1130,24 +1253,32 @@ update_and_summarize_rolling_history() {
             s = kp[2]
             m = bm[key] + 0
             r = br[key] + 0
-            printf "%d|%s|%d|%d\n", b, s, m, r > hist_out
+            printf "%d|%s|%d|%d|%d|%d\n", b, s, m, r, vm[key]+0, vr[key]+0 > hist_out
             all_u[s] = 1
             d24_m[s] += m
             d24_r[s] += r
-            if (b >= cut_1h - 299) {
+            if (b + 300 > cut_1h) {
                 h1_m[s] += m
                 h1_r[s] += r
+                if (b >= cut_1h) {
+                    h1_verified_m[s] += vm[key]
+                    h1_verified_r[s] += vr[key]
+                }
             }
         }
         close(hist_out)
         for (s in all_u) {
-            printf "%s|%d|%d|%d|%d\n", s, h1_m[s]+0, h1_r[s]+0, d24_m[s]+0, d24_r[s]+0
+            printf "%s|%d|%d|%d|%d|%d|%d\n",
+                s, h1_m[s]+0, h1_r[s]+0, d24_m[s]+0, d24_r[s]+0, h1_verified_m[s]+0, h1_verified_r[s]+0
         }
     }
-    ' "$hist_file" "$bkt_file" > "$out_summary" 2>/dev/null || true
+    ' "$prior_history" "$bkt_file" > "$out_summary"; then
+        rm -f "$tmp_new_hist"
+        return 1
+    fi
 
     if [[ "$read_only" != "true" && -f "$tmp_new_hist" ]]; then
-        mv -f "$tmp_new_hist" "$hist_file" 2>/dev/null || rm -f "$tmp_new_hist"
+        mv -f "$tmp_new_hist" "$hist_file" || { rm -f "$tmp_new_hist"; return 1; }
     else
         rm -f "$tmp_new_hist"
     fi
@@ -1178,7 +1309,9 @@ is_protected_system_account() {
     esac
     if [[ -n "${PROTECTED_ACCOUNTS:-}" ]]; then
         local p
-        for p in ${PROTECTED_ACCOUNTS//,/ }; do
+        local -a entries=()
+        read -r -a entries <<< "${PROTECTED_ACCOUNTS//,/ }"
+        for p in "${entries[@]}"; do
             p="${p,,}"
             [[ -z "$p" ]] && continue
             if [[ "$p" == "$acct" ]] || [[ "$p" == @* && "$acct" == *"$p" ]]; then
@@ -1236,17 +1369,7 @@ zmprov_account_action() {
                 su - zimbra -c 'IFS= read -r a && exec /opt/zimbra/bin/zmprov ma "$a" zimbraAccountStatus locked' >/dev/null 2>&1
             ;;
         lock_flush)
-            local zm_out="" zm_rc=0
-            zm_out=$(printf 'ma %s zimbraAccountStatus locked\nga %s zimbraAccountStatus\nfc account %s\n' "$account" "$account" "$account" | \
-                run_with_timeout "$ZMPROV_TIMEOUT_SECONDS" su - zimbra -c 'exec /opt/zimbra/bin/zmprov' 2>&1) || zm_rc=$?
-            if printf '%s\n' "$zm_out" | grep -q 'zimbraAccountStatus: locked'; then
-                if printf '%s\n' "$zm_out" | grep -q 'ERROR:'; then
-                    return 10
-                fi
-                return 0
-            fi
-            (( zm_rc == 0 )) && zm_rc=1
-            return "$zm_rc"
+            run_zmprov_lock_batch "$account" su - zimbra -c 'exec /opt/zimbra/bin/zmprov'
             ;;
         unlock)
             printf '%s\n' "$account" | run_with_timeout "$ZMPROV_TIMEOUT_SECONDS" \
@@ -1259,7 +1382,23 @@ zmprov_account_action() {
     esac
 }
 
-# Return codes: 0 = locked/already locked/disabled/protected cleanly; 1 = lock attempted and FAILED (will retry next cycle)
+run_zmprov_lock_batch() {
+    local account="$1"
+    shift
+    local zm_out zm_rc=0
+    zm_out=$(printf 'ma %s zimbraAccountStatus locked\nga %s zimbraAccountStatus\nfc account %s\n' "$account" "$account" "$account" |
+        run_with_timeout "$ZMPROV_TIMEOUT_SECONDS" "$@" 2>&1) || zm_rc=$?
+    if grep -Eq '(^|[[:space:]])zimbraAccountStatus: locked[[:space:]]*$' <<< "$zm_out"; then
+        if (( zm_rc != 0 )) || grep -q 'ERROR:' <<< "$zm_out"; then
+            return 10
+        fi
+        return 0
+    fi
+    (( zm_rc != 0 && zm_rc != 10 )) || zm_rc=1
+    return "$zm_rc"
+}
+
+# Return 10 for a confirmed lock with a failed cache flush.
 lock_zimbra_account() {
     local account="$1"
     local force_relock="${2:-false}"
@@ -1301,20 +1440,21 @@ lock_zimbra_account() {
         if (( rc == 0 )); then
             flush_note=" + cache flushed"
         elif (( rc == 10 )); then
-            rc=0
+            flush_note="; cache flush failed"
         fi
     else
         zmprov_account_action "lock" "$account" || rc=$?
+        (( rc != 10 )) || rc=1
     fi
 
-    if (( rc == 0 )); then
-        record_locked_account "$account"
+    if (( rc == 0 || rc == 10 )); then
+        record_locked_account "$account" || return 1
         if [[ "$force_relock" == "true" ]]; then
             echo "RE-LOCKED (Still sending after prior lock - re-locked via zmprov${flush_note})"
         else
             echo "LOCKED (Auto-locked now via zmprov${flush_note})"
         fi
-        return 0
+        return "$rc"
     elif (( rc == 127 )); then
         echo "LOCK FAILED (/opt/zimbra/bin/zmprov not found)"
         return 1
@@ -1324,7 +1464,39 @@ lock_zimbra_account() {
     fi
 }
 
-# Holds queued messages matching EITHER envelope sender OR correlated SASL Queue-IDs (catches spoofed From)
+# Persist bounded retries outside the short detection window. A successful
+# admin unlock removes the entry while holding the same monitor lock.
+# A failed lock is only valid under the same detection rules. Do not copy
+# secrets or notification settings into the retry database.
+lock_policy_id() {
+    local key digest
+    digest=$(
+        for key in "${!WARN_@}" "${!CRIT_@}" LOOKBACK_MINUTES RISK_SCORE_ENABLED \
+            MIN_EXTERNAL_DOMAINS_FOR_UNIQUE MIN_RECIPIENTS_FOR_FAIL_RATE \
+            SOURCE_IP_COUNT_MODE AUTH_FAIL_BEFORE_SUCCESS_MIN AMAVIS_SPAM_SCORE_THRESHOLD \
+            COUNT_INTERNAL_TO_INTERNAL TRUSTED_SUBMISSION_IPS INTERNAL_DOMAINS; do
+            printf '%s=%s\n' "$key" "${!key}"
+        done | sha256sum
+    ) || return 1
+    printf '%s' "${digest%% *}"
+}
+
+update_pending_remediation() {
+    local account="$1" action="${2:-}" expires="${3:-0}" attempts="${4:-0}" policy="${5:--}"
+    local file="$STATE_DIR/pending_remediation.db" input="$STATE_DIR/pending_remediation.db" tmp
+    [[ -f "$input" ]] || input="/dev/null"
+    [[ "$input" != "/dev/null" || -n "$action" ]] || return 0
+    tmp=$(mktemp "${file}.XXXXXX") || return 1
+    if ! awk -F'|' -v account="$account" '$1 != account' "$input" > "$tmp" ||
+        { [[ -n "$action" ]] && ! printf '%s|%s|%s|%s|%s\n' "$account" "$action" "$expires" "$attempts" "$policy" >> "$tmp"; } ||
+        ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"
+        log_msg "ERROR" "Could not update pending remediation state for ${account}"
+        return 1
+    fi
+}
+
+# Automated holds use verified queue IDs. Manual holds select by envelope sender.
 hold_sender_queue() {
     local sender="$1"
     local qid_map_file="${2:-}"
@@ -1340,7 +1512,7 @@ hold_sender_queue() {
     local pq_bin ps_bin
     pq_bin=$(find_postqueue_bin)
     ps_bin=$(find_postsuper_bin)
-    [[ -z "$pq_bin" || -z "$ps_bin" ]] && return 0
+    [[ -z "$pq_bin" || -z "$ps_bin" ]] && return 1
 
     local qids_to_hold
     qids_to_hold=$(run_with_timeout "$POSTQUEUE_TIMEOUT_SECONDS" "$pq_bin" -p 2>/dev/null | awk -v target="${sender,,}" -v qmap="$qid_map_file" '
@@ -1359,17 +1531,20 @@ hold_sender_queue() {
             qid = qid_raw
             sub(/[*!]$/, "", qid)
             s = tolower($7)
-            if (s == target || (qid in match_qid)) {
+            if ((qmap == "" && s == target) || (qid in match_qid)) {
                 print qid
             }
         }
-    ' || true)
+    ') || return 1
 
     if [[ -n "$qids_to_hold" ]]; then
         local cnt
         cnt=$(printf '%s\n' "$qids_to_hold" | wc -l | tr -d ' ')
-        printf '%s\n' "$qids_to_hold" | "$ps_bin" -h - >/dev/null 2>&1 || true
-        log_msg "CRITICAL" "Placed ${cnt} queued message(s) from ${sender} on HOLD"
+        if ! printf '%s\n' "$qids_to_hold" | run_with_timeout "$POSTQUEUE_TIMEOUT_SECONDS" "$ps_bin" -h - >/dev/null 2>&1; then
+            log_msg "ERROR" "Hold command failed for ${sender}; inspect current queue"
+            return 1
+        fi
+        log_msg "INFO" "Hold requested for ${cnt} queued message(s) from ${sender}"
         echo "$cnt"
     else
         echo "0"
@@ -1393,13 +1568,16 @@ release_sender_held_queue() {
             qid = $1; sub(/!$/, "", qid)
             if (tolower($7) == target) print qid
         }
-    ' || true)
+    ') || return 1
 
     if [[ -n "$qids_held" ]]; then
         local cnt
         cnt=$(printf '%s\n' "$qids_held" | wc -l | tr -d ' ')
-        printf '%s\n' "$qids_held" | "$ps_bin" -H - >/dev/null 2>&1 || true
-        log_msg "INFO" "Admin released ${cnt} held message(s) for ${sender}"
+        if ! printf '%s\n' "$qids_held" | run_with_timeout "$POSTQUEUE_TIMEOUT_SECONDS" "$ps_bin" -H - >/dev/null 2>&1; then
+            log_msg "ERROR" "Release command failed for ${sender}; inspect current queue"
+            return 1
+        fi
+        log_msg "INFO" "Release requested for ${cnt} held message(s) for ${sender}"
         echo "$cnt"
     else
         echo "0"
@@ -1412,9 +1590,9 @@ release_sender_held_queue() {
 # ==============================================================================
 html_escape() {
     local s="$1"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
+    s=${s//&/"&amp;"}
+    s=${s//</"&lt;"}
+    s=${s//>/"&gt;"}
     printf '%s' "$s"
 }
 
@@ -1505,7 +1683,7 @@ Content-Transfer-Encoding: 8bit
 ${body_text}
 EOF
 )
-    if printf "%s\n" "$email_payload" | "$sm_bin" -f "$RESOLVED_EMAIL_FROM" -t -i >/dev/null 2>&1; then
+    if printf "%s\n" "$email_payload" | run_with_timeout 20 "$sm_bin" -f "$RESOLVED_EMAIL_FROM" -t -i >/dev/null 2>&1; then
         log_msg "INFO" "Email alert sent (Local Postfix) to ${RESOLVED_EMAIL_TO}"
         return 0
     else
@@ -1626,16 +1804,19 @@ send_webhook_alert() {
 
     local resp
     resp=$(printf 'url = "%s"\n' "$url_esc" | "$ZSM_CURL_CMD" -sS -m 15 --config - -X POST \
-        -H "Content-Type: application/json" \
-        --data-binary "@${tmp_wh}" 2>&1)
+        -H "Content-Type: application/json" --output /dev/null --write-out '%{http_code}' \
+        --data-binary "@${tmp_wh}" 2>/dev/null)
     local rc=$?
     rm -f "$tmp_wh"
 
-    if (( rc == 0 )); then
+    if (( rc == 0 )) && [[ "$resp" =~ ^2[0-9]{2}$ ]]; then
         log_msg "INFO" "Webhook alert sent (${WEBHOOK_FORMAT})"
         return 0
     else
-        log_msg "ERROR" "Failed to send Webhook alert: ${resp:0:200}"
+        log_msg "ERROR" "Failed to send Webhook alert (curl rc=${rc}, HTTP ${resp:-unknown})"
+        if [[ "$resp" =~ ^4[0-9]{2}$ && "$resp" != "429" && "$resp" != "408" ]]; then
+            return 2
+        fi
         return 1
     fi
 }
@@ -1669,10 +1850,15 @@ queue_outbox_message() {
     mkdir -p "$outbox_dir" 2>/dev/null || true
 
     local safe_id
-    safe_id=$(printf '%s' "${dedup_id}_${channel}" | tr -c 'a-zA-Z0-9._-' '_')
+    safe_id=$(printf '%s' "${dedup_id}_${channel}" | tr -c 'a-zA-Z0-9.@%_+-' '_')
+    # Keep distinct addresses distinct, and leave room for .msg.tmp on disk.
+    if (( ${#safe_id} > 240 )); then
+        safe_id=$(printf '%s' "${dedup_id}_${channel}" | sha256sum) || return 1
+        safe_id="${safe_id%% *}_${channel}"
+    fi
     local fpath="${outbox_dir}/${safe_id}.msg"
     local created_ts="$now_ts"
-    local attempts=1
+    local attempts=0
     if [[ -f "$fpath" ]]; then
         local old_c old_a
         old_c=$(sed -n 's/^CREATED_TS=//p' "$fpath" | head -n 1)
@@ -1681,9 +1867,9 @@ queue_outbox_message() {
         [[ "$old_a" =~ ^[0-9]+$ ]] && attempts="$old_a"
     fi
 
-    (
-        umask 077
-        {
+    local tmp_message
+    tmp_message=$(mktemp "$outbox_dir/.message.XXXXXX") || return 1
+    if ! {
             printf 'CHANNEL=%s\n' "$channel"
             printf 'ATTEMPTS=%s\n' "$attempts"
             printf 'CREATED_TS=%s\n' "$created_ts"
@@ -1691,8 +1877,10 @@ queue_outbox_message() {
             printf 'SUBJECT=%s\n' "${subject//$'\n'/ }"
             printf '%s\n' "---PAYLOAD---"
             printf '%s' "$payload"
-        } > "$fpath"
-    )
+        } > "$tmp_message" || ! mv -f "$tmp_message" "$fpath"; then
+        rm -f "$tmp_message"
+        return 1
+    fi
     log_msg "WARN" "Queued failed ${channel} alert to outbox for retry (${safe_id})"
 }
 
@@ -1715,7 +1903,7 @@ flush_alert_outbox() {
         subject=$(sed -n 's/^SUBJECT=//p' "$fpath" | head -n 1)
         payload=$(awk 'found {print} /^---PAYLOAD---$/ {found=1}' "$fpath")
 
-        [[ ! "$attempts" =~ ^[0-9]+$ ]] && attempts=1
+        [[ ! "$attempts" =~ ^[0-9]+$ ]] && attempts=0
         [[ ! "$created_ts" =~ ^[0-9]+$ ]] && created_ts="$now_ts"
         [[ ! "$total_q" =~ ^[0-9]+$ ]] && total_q=0
 
@@ -1726,16 +1914,32 @@ flush_alert_outbox() {
             continue
         fi
 
-        local ok=1
+        # Disabled transports return success without sending. Keep their
+        # queued messages until the channel resumes or the normal TTL expires.
+        case "$channel" in
+            telegram) [[ "$TELEGRAM_ENABLED" == "true" && -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || continue ;;
+            email)    [[ "$EMAIL_ENABLED" == "true" ]] || continue ;;
+            webhook)  [[ "$WEBHOOK_ENABLED" == "true" && -n "$WEBHOOK_URL" ]] || continue ;;
+        esac
+        local ok=1 webhook_rc=0
         case "$channel" in
             telegram) send_telegram_alert "$payload" && ok=0 ;;
             email)    send_email_alert "$subject" "$payload" "$total_q" && ok=0 ;;
-            webhook)  send_webhook_alert "$payload" && ok=0 ;;
+            webhook)
+                send_webhook_alert "$payload" || webhook_rc=$?
+                if (( webhook_rc == 0 )); then
+                    ok=0
+                elif (( webhook_rc == 2 )); then
+                    rm -f "$fpath"
+                    processed=$(( processed + 1 ))
+                    continue
+                fi
+                ;;
             *)        rm -f "$fpath"; continue ;;
         esac
 
         if (( ok == 0 )); then
-            log_msg "INFO" "Delivered queued outbox alert $(basename "$fpath") on retry #${attempts}"
+            log_msg "INFO" "Delivered queued outbox alert $(basename "$fpath") on retry #$(( attempts + 1 ))"
             rm -f "$fpath"
         else
             local next_att=$(( attempts + 1 ))
@@ -1745,7 +1949,7 @@ flush_alert_outbox() {
     done
 }
 
-# Dispatches across all enabled channels; queues failures to outbox; returns 0 if >=1 succeeded
+# Return success after configured channels deliver or persist the alert.
 dispatch_notifications() {
     local dedup_id="$1"
     local tg_html="$2"
@@ -1754,40 +1958,33 @@ dispatch_notifications() {
     local total_q="$5"
     local wh_json="${6:-}"
 
-    local any_enabled=0
-    local any_ok=0
+    local unrecorded_failure=0 webhook_rc=0
 
-    if [[ "$TELEGRAM_ENABLED" == "true" ]]; then
-        any_enabled=1
-        if send_telegram_alert "$tg_html"; then
-            any_ok=1
-        elif [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
-            queue_outbox_message "$dedup_id" "telegram" "$mail_subj" "$total_q" "$tg_html"
-        fi
+    if [[ "$TELEGRAM_ENABLED" == "true" && -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
+        send_telegram_alert "$tg_html" ||
+            queue_outbox_message "$dedup_id" "telegram" "$mail_subj" "$total_q" "$tg_html" ||
+            unrecorded_failure=1
     fi
 
     if [[ "$EMAIL_ENABLED" == "true" ]]; then
-        any_enabled=1
-        if send_email_alert "$mail_subj" "$mail_body" "$total_q"; then
-            any_ok=1
-        else
-            queue_outbox_message "$dedup_id" "email" "$mail_subj" "$total_q" "$mail_body"
+        send_email_alert "$mail_subj" "$mail_body" "$total_q" ||
+            queue_outbox_message "$dedup_id" "email" "$mail_subj" "$total_q" "$mail_body" ||
+            unrecorded_failure=1
+    fi
+
+    if [[ "$WEBHOOK_ENABLED" == "true" && -n "$WEBHOOK_URL" && -n "$wh_json" ]]; then
+        send_webhook_alert "$wh_json" || webhook_rc=$?
+        if (( webhook_rc == 1 )); then
+            queue_outbox_message "$dedup_id" "webhook" "$mail_subj" "$total_q" "$wh_json" || unrecorded_failure=1
+        elif (( webhook_rc == 2 )); then
+            unrecorded_failure=1
         fi
     fi
 
-    if [[ "$WEBHOOK_ENABLED" == "true" && -n "$wh_json" ]]; then
-        any_enabled=1
-        if send_webhook_alert "$wh_json"; then
-            any_ok=1
-        elif [[ -n "$WEBHOOK_URL" ]]; then
-            queue_outbox_message "$dedup_id" "webhook" "$mail_subj" "$total_q" "$wh_json"
-        fi
+    if (( unrecorded_failure != 0 )); then
+        log_msg "ERROR" "Could not deliver or queue all configured channels for ${dedup_id}"
     fi
-
-    if (( any_enabled == 0 || any_ok == 1 )); then
-        return 0
-    fi
-    return 1
+    return "$unrecorded_failure"
 }
 
 # ==============================================================================
@@ -1850,11 +2047,11 @@ stream_zimbra_log_window() {
     file_first_line=$(head -n 1 "$ZIMBRA_LOG_FILE" 2>/dev/null || true)
     file_first_ts=$(parse_first_line_epoch "$file_first_line" "$now_epoch" "$cur_year" "$awk_bin")
 
-    if [[ "$file_first_ts" =~ ^[0-9]+$ ]] && (( file_first_ts > 0 && file_first_ts >= prune_cutoff )); then
+    if [[ "$file_first_ts" =~ ^[0-9]+$ ]] && (( file_first_ts == 0 || file_first_ts >= prune_cutoff )); then
         local prev_log
         prev_log=$(find_rotated_zimbra_log)
         if [[ -n "$prev_log" ]]; then
-            tail -n "$LOG_TAIL_LINES" "$prev_log" 2>/dev/null
+            tail -n "$LOG_MAX_TAIL_LINES" "$prev_log" || return 1
         fi
         tail -n "$LOG_MAX_TAIL_LINES" "$ZIMBRA_LOG_FILE" 2>/dev/null
         return 0
@@ -1889,7 +2086,7 @@ analyze_aux_zimbra_logs() {
     : > "$webmail_ips_out"
     : > "$auth_events_out"
 
-    local win_cutoff=$(( now_epoch - LOOKBACK_MINUTES * 60 ))
+    local win_cutoff=$(( now_epoch - LOOKBACK_MINUTES * 60 + 1 ))
 
     # 1. mailbox.log: real originating IP (oip= / ip=) for Webmail/SOAP/ActiveSync SendMsg
     if [[ -r "$ZIMBRA_MAILBOX_LOG_FILE" ]]; then
@@ -1912,7 +2109,7 @@ analyze_aux_zimbra_logs() {
                 } else {
                     ts = 0
                 }
-                if (ts > 0 && (ts < win_cutoff || ts > now_epoch + 300)) next
+                if (ts <= 0 || ts < win_cutoff || ts > now_epoch) next
 
                 acct = ""
                 if (match($0, /name=[^;\] ]+/)) {
@@ -1928,11 +2125,7 @@ analyze_aux_zimbra_logs() {
                     cip = substr($0, RSTART + 4, RLENGTH - 4)
                 }
                 if (cip != "" && !(cip in is_lip)) {
-                    pair = acct "|" cip
-                    if (!(pair in seen)) {
-                        seen[pair] = 1
-                        print pair
-                    }
+                    print acct "|" cip "|" ts
                 }
             }' >> "$webmail_ips_out" 2>/dev/null || true
     fi
@@ -1942,7 +2135,7 @@ analyze_aux_zimbra_logs() {
         tail -n "$AUX_LOG_TAIL_LINES" "$ZIMBRA_AUDIT_LOG_FILE" 2>/dev/null | \
             grep -E "cmd=Auth|authentication failed|invalid password" 2>/dev/null | \
             "$awk_bin" -v win_cutoff="$win_cutoff" -v now_epoch="$now_epoch" -v local_ips="$local_ips" \
-                -v fail_min="$AUTH_FAIL_BEFORE_SUCCESS_MIN" -v ip_fail_thresh="$WARN_AUTH_FAIL_PER_IP" -v web_out="$webmail_ips_out" '
+                -v fail_min="$AUTH_FAIL_BEFORE_SUCCESS_MIN" '
             BEGIN {
                 n = split(local_ips, arr, /[[:space:],]+/)
                 for (i = 1; i <= n; i++) if (arr[i] != "") is_lip[arr[i]] = 1
@@ -1959,7 +2152,7 @@ analyze_aux_zimbra_logs() {
                 } else {
                     ts = 0
                 }
-                if (ts > 0 && (ts < win_cutoff || ts > now_epoch + 300)) next
+                if (ts <= 0 || ts < win_cutoff || ts > now_epoch) next
 
                 cip = ""
                 if (match($0, /oip=[0-9a-fA-F.:]+/)) {
@@ -1982,12 +2175,10 @@ analyze_aux_zimbra_logs() {
                     fail_ip[cip]++
                     if (acct != "") fail_pair[acct "|" cip]++
                 } else if (index($0, "cmd=Auth") > 0 && acct != "" && index(acct, "@") > 0) {
-                    # Successful auth: flag if THIS account failed >= fail_min from this IP,
-                    # OR if this IP exceeded mass brute-force threshold (prevents office NAT false alerts)
+                    # Pair failures with the same account and IP.
                     fp = fail_pair[acct "|" cip] + 0
-                    fi = fail_ip[cip] + 0
-                    if (fp >= fail_min || fi >= ip_fail_thresh) {
-                        fc = (fp >= fail_min ? fp : fi)
+                    if (fp >= fail_min) {
+                        fc = fp
                         if (!(acct in compromised) || fc > comp_cnt[acct]) {
                             compromised[acct] = cip
                             comp_cnt[acct] = fc
@@ -2014,6 +2205,7 @@ analyze_zimbra_log() {
     local aux_webmail_file="${5:-}"
     local sasl_fail_out="${6:-}"
     local history_scan_mins="${7:-$LOOKBACK_MINUTES}"
+    local window_end="${8:-${ZSM_NOW_EPOCH:-$(date +%s)}}"
 
     : > "$out_file"
     [[ -n "$sys_sum_file" ]] && echo "0|0|0|0" > "$sys_sum_file"
@@ -2021,9 +2213,9 @@ analyze_zimbra_log() {
     [[ -n "$qid_map_file" ]] && : > "$qid_map_file"
     [[ -n "$sasl_fail_out" ]] && : > "$sasl_fail_out"
 
-    if [[ ! -f "$ZIMBRA_LOG_FILE" ]]; then
-        log_msg "WARN" "Zimbra log file not found: $ZIMBRA_LOG_FILE"
-        return 0
+    if [[ ! -f "$ZIMBRA_LOG_FILE" || ! -r "$ZIMBRA_LOG_FILE" ]]; then
+        log_msg "WARN" "Zimbra log unavailable: $ZIMBRA_LOG_FILE"
+        return 1
     fi
 
     resolve_zimbra_settings
@@ -2034,23 +2226,23 @@ analyze_zimbra_log() {
     local_ips=$(get_local_ips)
     local unlock_file="$STATE_DIR/unlock_cutoff.db"
     local awk_bin
-    awk_bin=$(find_awk_bin)
+    awk_bin=$(find_awk_bin) || return 1
 
     (( history_scan_mins < LOOKBACK_MINUTES )) && history_scan_mins="$LOOKBACK_MINUTES"
     (( history_scan_mins > 60 )) && history_scan_mins=60
-    local prune_cutoff=$(( now_epoch - (history_scan_mins * 60) - 120 ))
+    local prune_cutoff=$(( ((window_end - history_scan_mins * 60) / 300) * 300 - 120 ))
 
     stream_zimbra_log_window "$prune_cutoff" "$now_epoch" "$cur_year" "$awk_bin" | "$awk_bin" \
         -v now_epoch="$now_epoch" \
         -v cur_year="$cur_year" \
-        -v win_mins="$LOOKBACK_MINUTES" \
+        -v win_mins="$LOOKBACK_MINUTES" -v window_end="$window_end" \
         -v hist_mins="$history_scan_mins" \
         -v prune_cutoff="$prune_cutoff" \
         -v count_internal="$COUNT_INTERNAL_TO_INTERNAL" \
         -v internal_domains="$RESOLVED_INTERNAL_DOMAINS" \
         -v default_domain="$RESOLVED_DEFAULT_DOMAIN" \
         -v alert_from_addr="${RESOLVED_EMAIL_FROM,,}" \
-        -v local_ips="$local_ips" \
+        -v local_ips="$local_ips" -v trusted_submission_ips="$TRUSTED_SUBMISSION_IPS" \
         -v ip_count_mode="$SOURCE_IP_COUNT_MODE" \
         -v amavis_thresh="$AMAVIS_SPAM_SCORE_THRESHOLD" \
         -v unlock_file="$unlock_file" \
@@ -2060,8 +2252,8 @@ analyze_zimbra_log() {
         -v qid_map_file="$qid_map_file" \
         -v sasl_fail_file="$sasl_fail_out" '
     BEGIN {
-        win_cutoff  = now_epoch - (win_mins * 60)
-        hist_cutoff = now_epoch - (hist_mins * 60)
+        win_cutoff  = window_end - (win_mins * 60) + 1
+        hist_cutoff = int((window_end - hist_mins * 60) / 300) * 300
         sys_tot = 0; sys_snt = 0; sys_def = 0; sys_bnc = 0
         amavis_limit = amavis_thresh + 0
         prev_ts_key = ""; prev_ts = 0; prev_hms = ""
@@ -2072,6 +2264,8 @@ analyze_zimbra_log() {
         }
         is_local_ip["127.0.0.1"] = 1
         is_local_ip["::1"] = 1
+        n_trusted = split(trusted_submission_ips, trusted, /[[:space:],]+/)
+        for (i = 1; i <= n_trusted; i++) if (trusted[i] != "") is_trusted_submission[trusted[i]] = 1
 
         split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", mnames, " ")
         for (i = 1; i <= 12; i++) m_map[mnames[i]] = sprintf("%02d", i)
@@ -2094,14 +2288,31 @@ analyze_zimbra_log() {
         if (webmail_ips_file != "") {
             while ((getline wline < webmail_ips_file) > 0) {
                 split(wline, wparts, "|")
-                if (wparts[1] != "" && wparts[2] != "") {
-                    wa = tolower(wparts[1]); wi = wparts[2]
-                    if (!(wa in aux_ip_list)) aux_ip_list[wa] = wi
-                    else if (index(" " aux_ip_list[wa] " ", " " wi " ") == 0) aux_ip_list[wa] = aux_ip_list[wa] " " wi
+                if (wparts[1] != "" && wparts[2] != "" && wparts[3] > 0) {
+                    wk = tolower(wparts[1]) SUBSEP wparts[3]
+                    web_ip[wk, ++web_count[wk]] = wparts[2]
                 }
             }
             close(webmail_ips_file)
         }
+    }
+
+    # A mailbox send can corroborate one root queue ID, including all of
+    # its recipients and retries. Allow up to 5s for local SMTP submission.
+    function match_webmail(sender, root, birth,    id, lag, key, idx) {
+        id = sender SUBSEP root
+        if (id in matched_web) return matched_web[id]
+        if (birth < win_cutoff || birth > window_end) return 0
+        for (lag = 0; lag <= 5; lag++) {
+            key = sender SUBSEP (birth - lag)
+            if ((key in web_count) && web_count[key] > 0) {
+                idx = web_count[key]--
+                record_ip(sender, web_ip[key, idx])
+                has_mailbox_send[sender] = 1
+                return (matched_web[id] = 1)
+            }
+        }
+        return (matched_web[id] = 0)
     }
 
     # Ultra-fast timestamp parser with per-second cache (avoids field split & mktime on 99.5% of lines)
@@ -2168,19 +2379,50 @@ analyze_zimbra_log() {
         return ""
     }
 
-    function ip_subnet_key(cip,   parts, n) {
-        if (ip_count_mode == "exact") return cip
-        if (index(cip, ".") > 0) {
-            n = split(cip, parts, ".")
-            if (n == 4) return parts[1] "." parts[2] "." parts[3] ".0/24"
-        } else if (index(cip, ":") > 0) {
-            n = split(cip, parts, ":")
-            if (n >= 4) return parts[1] ":" parts[2] ":" parts[3] ":" parts[4] "::/64"
+    function normalize_ip(cip,   sides, left, right, n, l, r, i, part, address) {
+        cip = tolower(cip)
+        if (index(cip, ":") == 0) {
+            if (split(cip, left, ".") != 4) return ""
+            for (i = 1; i <= 4; i++) if (left[i] !~ /^[0-9]{1,3}$/ || left[i]+0 > 255) return ""
+            return sprintf("%d.%d.%d.%d", left[1], left[2], left[3], left[4])
         }
-        return cip
+        if (cip ~ /\./) {
+            if (!match(cip, /[0-9]+(\.[0-9]+){3}$/)) return ""
+            part = substr(cip, RSTART)
+            address = normalize_ip(part)
+            if (address == "") return ""
+            split(address, left, ".")
+            cip = substr(cip, 1, length(cip)-length(part)) sprintf("%x:%x", 256*left[1]+left[2], 256*left[3]+left[4])
+        }
+        n = split(cip, sides, /::/)
+        if (n > 2) return ""
+        l = split(sides[1], left, ":")
+        r = (n == 2 ? split(sides[2], right, ":") : 0)
+        if ((n == 1 && l != 8) || (n == 2 && l+r >= 8)) return ""
+        address = ""
+        for (i = 1; i <= 8; i++) {
+            part = (i <= l ? left[i] : (i > 8-r ? right[i-8+r] : "0"))
+            if (part !~ /^[0-9a-f]{1,4}$/) return ""
+            address = address (i > 1 ? ":" : "") substr("0000", 1, 4-length(part)) part
+        }
+        if (substr(address, 1, 30) == "0000:0000:0000:0000:0000:ffff:") {
+            l = strtonum("0x" substr(address,31,4))
+            r = strtonum("0x" substr(address,36,4))
+            return sprintf("%d.%d.%d.%d", int(l/256), l%256, int(r/256), r%256)
+        }
+        return address
     }
 
-    function record_ip(acct, cip,   net) {
+    function ip_subnet_key(cip,   parts) {
+        if (ip_count_mode == "exact") return cip
+        if (index(cip, ".") > 0) {
+            split(cip, parts, ".")
+            return parts[1] "." parts[2] "." parts[3] ".0/24"
+        }
+        return substr(cip, 1, 19) "::/64"
+    }
+
+    function record_ip(acct, cip,   net, normalized) {
         if (cip == "" || cip == "127.0.0.1" || cip == "::1" || cip == "localhost" || cip == "webmail/local") {
             if (!(acct in has_any_ip)) {
                 has_any_ip[acct] = 1
@@ -2188,8 +2430,11 @@ analyze_zimbra_log() {
             }
             return
         }
-        if (!((acct "|" cip) in seen_ip)) {
-            seen_ip[acct "|" cip] = 1
+        normalized = normalize_ip(cip)
+        if (normalized == "" || normalized == "0000:0000:0000:0000:0000:0000:0000:0001" ||
+            normalized == "127.0.0.1") return
+        if (!((acct "|" normalized) in seen_ip)) {
+            seen_ip[acct "|" normalized] = 1
             win_real_ip_cnt[acct]++
             has_any_ip[acct] = 1
             if (sender_ips[acct] == "" || sender_ips[acct] == "webmail/local") {
@@ -2198,7 +2443,7 @@ analyze_zimbra_log() {
                 sender_ips[acct] = sender_ips[acct] ", " cip
             }
         }
-        net = ip_subnet_key(cip)
+        net = ip_subnet_key(normalized)
         if (!((acct "|" net) in seen_net)) {
             seen_net[acct "|" net] = 1
             win_net_cnt[acct]++
@@ -2217,7 +2462,7 @@ analyze_zimbra_log() {
     {
         # EARLY PRUNING: Skip lines outside [prune_cutoff, now_epoch + 300] BEFORE regex or array allocation!
         ts = parse_epoch_fast($0)
-        if (ts > 0 && (ts < prune_cutoff || ts > now_epoch + 300)) next
+        if (ts <= 0 || ts < prune_cutoff || ts > now_epoch) next
 
         has_postfix = (index($0, "postfix/") > 0)
         has_amavis  = (index($0, "amavis[") > 0)
@@ -2225,9 +2470,14 @@ analyze_zimbra_log() {
 
         # 0. Postfix SASL authentication failure (Brute-force tracking)
         if (has_postfix && index($0, "authentication failed") > 0 && index($0, "SASL ") > 0) {
-            if (ts >= win_cutoff && match($0, /\[[0-9a-fA-F.:]+\]/)) {
-                fip = substr($0, RSTART + 1, RLENGTH - 2)
-                if (!(fip in is_local_ip)) sasl_fail_ip[fip]++
+            if (ts >= win_cutoff && match($0, /warning: [^[:space:]\[]*\[[0-9a-fA-F.:]+\]: SASL /)) {
+                fip = substr($0, RSTART, RLENGTH)
+                sub(/^[^\[]*\[/, "", fip)
+                sub(/\]: SASL $/, "", fip)
+                fip_normalized = normalize_ip(fip)
+                if (fip_normalized != "" && !(fip in is_local_ip)) {
+                    sasl_fail_ip[fip_normalized]++
+                }
             }
             next
         }
@@ -2254,7 +2504,8 @@ analyze_zimbra_log() {
                         q_amavis_spam[aqid] = 1
                     }
                 }
-                if (index($0, "Blocked ") > 0 && (index($0, "ORIGINATING") > 0 || index($0, "MYNETS") > 0 || (aqid != "" && (aqid in q_sasl)))) {
+                if (index($0, "Blocked ") > 0 && aqid != "" &&
+                    ((aqid in q_sasl) || ((aqid in q_local_client) && !(aqid in q_ext_client)))) {
                     asender = ""
                     if (aqid != "" && (aqid in q_sasl)) {
                         asender = q_sasl[aqid]
@@ -2266,7 +2517,8 @@ analyze_zimbra_log() {
                         q_amavis_blocked_acct[am_key] = asender
                         q_amavis_blocked_ts[am_key] = ts
                         q_amavis_blocked_hms[am_key] = line_hms
-                        if (aqid != "" && (aqid in q_sasl)) q_amavis_blocked_sasl[am_key] = 1
+                        if (aqid in q_sasl || aqid in q_verified_relay) q_amavis_blocked_verified[am_key] = 1
+                        if (aqid in q_sasl) q_amavis_blocked_sasl[am_key] = 1
                         if (aqid != "" && (aqid in q_ip)) {
                             q_amavis_blocked_ip[am_key] = q_ip[aqid]
                         } else if (match($0, /\[[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\]/)) {
@@ -2279,7 +2531,7 @@ analyze_zimbra_log() {
         }
 
         # 2. Postfix SASL Authenticated Submission
-        if (index($0, "sasl_username=") > 0) {
+        if (index($0, "/smtpd[") > 0 && index($0, "sasl_username=") > 0) {
             qid = ""
             if (match($0, /: [0-9A-Za-z]+: client=/)) {
                 qid = substr($0, RSTART + 2, RLENGTH - 11)
@@ -2325,6 +2577,7 @@ analyze_zimbra_log() {
             if (qid != "" && !is_filter_reinject) {
                 if (cip in is_local_ip) {
                     q_local_client[qid] = 1
+                    if (cip in is_trusted_submission) q_verified_relay[qid] = 1
                     if (!(qid in q_root)) q_root[qid] = qid
                     if (!(qid in q_birth_ts)) q_birth_ts[qid] = ts
                     if (!(qid in q_birth_hms) && line_hms != "") q_birth_hms[qid] = line_hms
@@ -2394,6 +2647,7 @@ analyze_zimbra_log() {
                     if (qid in q_from) q_from[qid2] = q_from[qid]
                     if (qid in q_ip) q_ip[qid2] = q_ip[qid]
                     if (qid in q_local_client) q_local_client[qid2] = q_local_client[qid]
+                    if (qid in q_verified_relay) q_verified_relay[qid2] = 1
                     if (qid in q_ext_client) {
                         q_ext_client[qid2] = 1
                         delete q_local_client[qid2]
@@ -2439,13 +2693,12 @@ analyze_zimbra_log() {
             } else if (env_from != "" && env_from != "<>") {
                 fdom = extract_domain(env_from)
                 if (fdom in int_dom) {
-                    if ((qid in q_local_client) || (qid in q_pickup_uid) || !(rdom in int_dom)) {
-                        if (!((qid in q_pickup_uid) && is_system_pickup_sender(env_from))) {
-                            acct = env_from
-                            ev_origin = (qid in q_pickup_uid ? "pickup" : "webmail")
-                        }
+                    if ((qid in q_local_client) && !(qid in q_pickup_uid)) {
+                        acct = env_from
+                        ev_origin = "webmail"
                     }
-                } else if ((qid in q_pickup_uid) && !(rdom in int_dom) && !is_system_pickup_sender(env_from)) {
+                }
+                if (acct == "" && (qid in q_pickup_uid) && !(rdom in int_dom) && !is_system_pickup_sender(env_from)) {
                     # Local script / webshell sending outbound mail with spoofed external From
                     acct = "local-pickup-uid:" q_pickup_uid[qid]
                     ev_origin = "pickup"
@@ -2486,11 +2739,13 @@ analyze_zimbra_log() {
                 submit_ts = ts
             }
 
-            if (submit_ts < hist_cutoff) next
+            if (submit_ts < hist_cutoff || submit_ts > window_end) next
             if ((acct in unlock_ts) && submit_ts <= unlock_ts[acct]) next
 
-            # Track QID -> account map for spoof-aware queue hold
-            if (qid_map_file != "") {
+            verified_submitter = (ev_origin == "sasl" ||
+                (ev_origin == "webmail" && (qid in q_verified_relay ||
+                    match_webmail(acct, root_qid, submit_ts))))
+            if (qid_map_file != "" && verified_submitter) {
                 qid_owner[qid] = acct
                 qid_owner[root_qid] = acct
             }
@@ -2511,11 +2766,22 @@ analyze_zimbra_log() {
                 all_bkts[bkt_key] = 1
             }
 
+            if (verified_submitter && !(b_mkey in b_seen_verified_msg)) {
+                b_seen_verified_msg[b_mkey] = 1
+                b_verified_msgs[bkt_key]++
+            }
+            if (verified_submitter && !(b_rkey in b_seen_verified_rcpt)) {
+                b_seen_verified_rcpt[b_rkey] = 1
+                b_verified_rcpts[bkt_key]++
+            }
+
             # Short-window (LOOKBACK_MINUTES) detailed evaluation
             if (submit_ts < win_cutoff) next
 
             all_senders[acct] = 1
             if (submit_ts > win_last_submit_ts[acct]) win_last_submit_ts[acct] = submit_ts
+            if (!verified_submitter) has_unverified[acct] = 1
+            if (qid in q_verified_relay) has_trusted_relay[acct] = 1
             if (ev_origin == "sasl") has_sasl[acct] = 1
             else if (ev_origin == "pickup") has_pickup[acct] = 1
             else has_webmail[acct] = 1
@@ -2569,13 +2835,13 @@ analyze_zimbra_log() {
 
             if (st == "bounced" || st == "deferred") {
                 low_line = tolower($0)
-                if (index(low_line, "5.7.1") > 0 || index(low_line, "4.7.28") > 0 ||
+                if (index(low_line, "4.7.28") > 0 ||
                     index(low_line, "unsolicited") > 0 || index(low_line, "spamhaus") > 0 ||
                     index(low_line, "barracuda") > 0 || index(low_line, "sorbs") > 0 ||
                     index(low_line, "spamcop") > 0 || index(low_line, "blacklisted") > 0 ||
                     index(low_line, "blocked using") > 0 || index(low_line, "rejected as spam") > 0) {
-                    if (!(dr_key in seen_rbl_dr)) {
-                        seen_rbl_dr[dr_key] = 1
+                    if (!(msg_key in seen_rbl_msg) && !is_amavis_flagged) {
+                        seen_rbl_msg[msg_key] = 1
                         win_rbl[acct]++
                     }
                 }
@@ -2595,19 +2861,29 @@ analyze_zimbra_log() {
             if (k in counted_qids) continue
             acct = q_amavis_blocked_acct[k]
             bts  = q_amavis_blocked_ts[k]
-            if (bts < hist_cutoff) continue
+            if (bts < hist_cutoff || bts > window_end) continue
             if ((acct in unlock_ts) && bts <= unlock_ts[acct]) continue
 
             bkt = int(bts / 300) * 300
             bkt_key = bkt "|" acct
             b_msgs[bkt_key]++
             b_rcpts[bkt_key]++
+            if (!(k in q_amavis_blocked_verified) && (k in q_birth_ts) &&
+                match_webmail(acct, (k in q_root ? q_root[k] : k), q_birth_ts[k])) {
+                q_amavis_blocked_verified[k] = 1
+            }
+            if (k in q_amavis_blocked_verified) {
+                b_verified_msgs[bkt_key]++
+                b_verified_rcpts[bkt_key]++
+            }
             all_bkts[bkt_key] = 1
 
             if (bts < win_cutoff) continue
             sys_tot++; sys_bnc++
             all_senders[acct] = 1
             if (bts > win_last_submit_ts[acct]) win_last_submit_ts[acct] = bts
+            if (!(k in q_amavis_blocked_verified)) has_unverified[acct] = 1
+            if (k in q_verified_relay) has_trusted_relay[acct] = 1
             if (k in q_amavis_blocked_sasl) has_sasl[acct] = 1
             else has_webmail[acct] = 1
             win_msgs[acct]++
@@ -2621,23 +2897,14 @@ analyze_zimbra_log() {
             }
         }
 
-        # Enrich Webmail/SOAP accounts with real client IPs from mailbox.log
-        for (s in all_senders) {
-            if ((s in has_webmail) && (s in aux_ip_list)) {
-                n_aux = split(aux_ip_list[s], aips, " ")
-                for (i = 1; i <= n_aux; i++) {
-                    if (aips[i] != "") record_ip(s, aips[i])
-                }
-            }
-        }
-
         if (sys_file != "") {
             printf "%d|%d|%d|%d\n", sys_tot, sys_snt, sys_def, sys_bnc > sys_file
         }
         if (bkt_file != "") {
             for (bk in all_bkts) {
                 split(bk, bp, "|")
-                printf "%d|%s|%d|%d\n", bp[1], bp[2], b_msgs[bk]+0, b_rcpts[bk]+0 > bkt_file
+                printf "%d|%s|%d|%d|%d|%d\n", bp[1], bp[2],
+                    b_msgs[bk]+0, b_rcpts[bk]+0, b_verified_msgs[bk]+0, b_verified_rcpts[bk]+0 > bkt_file
             }
         }
         if (qid_map_file != "") {
@@ -2669,8 +2936,10 @@ analyze_zimbra_log() {
             if ((s in has_sasl) && (s in has_webmail)) orig = "SASL + Webmail/SOAP"
             else if (s in has_sasl) orig = "SASL (external client)"
             else if (s in has_pickup) orig = "Local pickup"
-            else if (s in aux_ip_list) orig = "Webmail/SOAP"
+            else if (s in has_mailbox_send) orig = "Webmail/SOAP"
+            else if (s in has_trusted_relay) orig = "Trusted SMTP relay"
             else orig = "Webmail/SOAP (local)"
+            if ((s in has_unverified) && !(s in has_pickup)) orig = orig " (unverified)"
 
             ips = (sender_ips[s] != "" ? sender_ips[s] : "webmail/local")
             if (ri_cnt > 5) {
@@ -2693,7 +2962,7 @@ analyze_postfix_queue() {
 
     local pq_bin
     pq_bin=$(find_postqueue_bin)
-    [[ -z "$pq_bin" ]] && return 0
+    [[ -z "$pq_bin" ]] && return 1
 
     run_with_timeout "$POSTQUEUE_TIMEOUT_SECONDS" "$pq_bin" -p 2>/dev/null | awk -v sum_out="$summary_file" '
     BEGIN {
@@ -2738,7 +3007,11 @@ analyze_postfix_queue() {
             printf "%s|%d|%d|%s\n", u, q_live[u]+0, q_hold[u]+0, reason
         }
     }
-    ' | sort -t'|' -k2,2nr -k3,3nr > "$out_file"
+    ' | sort -t'|' -k2,2nr -k3,3nr > "$out_file" || {
+        : > "$out_file"
+        echo "0|0|0|0" > "$summary_file"
+        return 1
+    }
 }
 
 append_reason() {
@@ -2816,10 +3089,31 @@ EOF
 
 # Read-only DNSBL reputation check using system resolver.
 # Treats 127.255.255.x (Spamhaus public resolver block) as QUERY_ERROR, never false blacklist.
+query_rbl_ipv4() {
+    local query="$1" response
+    response=$(run_with_timeout 4 "$ZSM_DIG_CMD" +time=2 +tries=1 +noall +comments +answer A "$query" 2>/dev/null) || return 1
+    awk '
+        /status: NXDOMAIN,/ {recognized=1}
+        /status: NOERROR,/ {recognized=1}
+        $4 == "A" {
+            if ($5 ~ /^127\.0\.0\.([2-9]|1[0-9]|20)$/) listed=$5
+            else invalid=$5
+        }
+        END {
+            if (listed != "") print listed
+            else if (invalid ~ /^127\.255\./) print invalid
+            else if (invalid != "") exit 1
+            else if (!recognized) exit 1
+        }
+    ' <<< "$response"
+}
+
 run_rbl_check() {
     local mode="${1:-manual}" # "manual" (--check-rbl) or "auto" (periodic inside --run)
-    load_config
-    resolve_zimbra_settings
+    if [[ "$mode" == "manual" ]]; then
+        load_config || return 1
+        resolve_zimbra_settings
+    fi
 
     local now_ts="${ZSM_NOW_EPOCH:-$(date +%s)}"
     local last_file="$STATE_DIR/rbl_last_check.ts"
@@ -2852,7 +3146,7 @@ run_rbl_check() {
         echo "------------------------------------------------------------------------------"
     fi
 
-    local ip rbl any_listed=0
+    local ip rbl any_listed=0 any_error=0
     for ip in $check_ips; do
         if ! is_valid_ipv4 "$ip" || is_private_ipv4 "$ip"; then
             [[ "$mode" == "manual" ]] && echo " [SKIP] ${ip} is not a public IPv4 address."
@@ -2862,38 +3156,37 @@ run_rbl_check() {
         IFS='.' read -r o1 o2 o3 o4 <<< "$ip"
         rev="${o4}.${o3}.${o2}.${o1}"
 
-        local listed_list="" err_list=""
+        local prev_listed=""
+        if [[ -f "$state_file" ]]; then
+            prev_listed=$(awk -F'|' -v t="$ip" '$1 == t {v=$2} END {print v}' "$state_file") || return 1
+        fi
+        local listed_list="" unresolved=0
         for rbl in $RBL_PROVIDERS; do
-            local ans=""
-            ans=$(dns_lookup_ipv4 "${rev}.${rbl}" || true)
-            if [[ -z "$ans" ]]; then
-                [[ "$mode" == "manual" ]] && printf " [CLEAN]       %-16s on %s\n" "$ip" "$rbl"
-            elif [[ "$ans" =~ ^127\.255\. ]]; then
-                err_list="${err_list:+${err_list}, }${rbl}(${ans})"
-                [[ "$mode" == "manual" ]] && printf " [QUERY_ERROR] %-16s on %-26s -> %s (resolver blocked, NOT listed)\n" "$ip" "$rbl" "$ans"
-                log_msg "WARN" "RBL query error for ${ip} on ${rbl}: ${ans} (public DNS resolver blocked)"
-            elif [[ "$ans" =~ ^127\.0\.0\.([2-9]|1[0-9]|20)$ ]]; then
+            local ans="" query_rc=0
+            ans=$(query_rbl_ipv4 "${rev}.${rbl}") || query_rc=$?
+            if (( query_rc != 0 )) || [[ "$ans" == 127.255.* ]]; then
+                any_error=1
+                unresolved=1
+                [[ "$mode" == "manual" ]] && printf " [QUERY_ERROR] %-16s on %-26s -> %s\n" "$ip" "$rbl" "${ans:-unavailable}"
+                log_msg "WARN" "RBL result unavailable for ${ip} on ${rbl}: ${ans:-lookup failed}"
+                if [[ ", ${prev_listed}, " == *", ${rbl}, "* ]]; then
+                    listed_list="${listed_list:+${listed_list}, }${rbl}"
+                fi
+            elif [[ -n "$ans" ]]; then
                 listed_list="${listed_list:+${listed_list}, }${rbl}"
                 any_listed=1
                 [[ "$mode" == "manual" ]] && printf " [LISTED!]     %-16s on %-26s -> %s\n" "$ip" "$rbl" "$ans"
             else
-                [[ "$mode" == "manual" ]] && printf " [INFO]        %-16s on %-26s -> %s (ignored code)\n" "$ip" "$rbl" "$ans"
+                [[ "$mode" == "manual" ]] && printf " [CLEAN]       %-16s on %s\n" "$ip" "$rbl"
             fi
         done
 
-        # Compare against previous state to alert ONLY on state transitions (new listing or delisted)
-        local prev_listed=""
-        if [[ -f "$state_file" ]]; then
-            prev_listed=$(awk -F'|' -v t="$ip" '$1 == t {v=$2} END {print v}' "$state_file" 2>/dev/null || true)
+        # Preserve the previous listing if a complete recovery cannot be verified.
+        [[ "$mode" == "manual" ]] && continue
+        if [[ -z "$listed_list" && -n "$prev_listed" ]] && (( unresolved )); then
+            continue
         fi
         if [[ "$listed_list" != "$prev_listed" ]]; then
-            mkdir -p "$STATE_DIR" 2>/dev/null || true
-            if [[ -f "$state_file" ]]; then
-                awk -F'|' -v t="$ip" '$1 != t' "$state_file" > "${state_file}.tmp" 2>/dev/null || true
-                mv -f "${state_file}.tmp" "$state_file"
-            fi
-            printf '%s|%s\n' "$ip" "$listed_list" >> "$state_file"
-
             if [[ "$mode" == "auto" ]]; then
                 local rbl_sev rbl_title rbl_detail
                 if [[ -n "$listed_list" ]]; then
@@ -2931,13 +3224,25 @@ EOF
                     "$VERSION" "$rbl_sev" "$(json_escape "$srv_host")" "$(json_escape "$ip")" "$(json_escape "$now_str")" "$(json_escape "$listed_list")" "$(json_escape "$prev_listed")")
                 wh_json=$(build_webhook_payload "$mail_body" "$gjson")
                 log_json_event "$gjson"
-                dispatch_notifications "rbl_${ip}" "$tg_msg" "[Zimbra RBL ${rbl_sev}] ${ip} on ${srv_host}" "$mail_body" 0 "$wh_json" || true
+                if ! dispatch_notifications "rbl_${ip}" "$tg_msg" "[Zimbra RBL ${rbl_sev}] ${ip} on ${srv_host}" "$mail_body" 0 "$wh_json"; then
+                    continue
+                fi
+                local tmp_rbl input="/dev/null"
+                [[ ! -f "$state_file" ]] || input="$state_file"
+                tmp_rbl=$(mktemp "${state_file}.XXXXXX") || return 1
+                if ! awk -F'|' -v t="$ip" '$1 != t' "$input" > "$tmp_rbl" ||
+                    ! printf '%s|%s\n' "$ip" "$listed_list" >> "$tmp_rbl" ||
+                    ! mv -f "$tmp_rbl" "$state_file"; then
+                    rm -f "$tmp_rbl"
+                    return 1
+                fi
             fi
         fi
     done
 
     if [[ "$mode" == "manual" ]]; then
         echo "=============================================================================="
+        (( any_error == 0 )) || return 2
         return "$any_listed"
     fi
     return 0
@@ -2945,7 +3250,7 @@ EOF
 
 # Strictly READ-ONLY Anti-Spam Security Posture Audit (NEVER executes or prints server mutation commands)
 run_security_audit() {
-    load_config
+    load_config || return 1
     resolve_zimbra_settings
     local srv_host srv_ip dom score=0 max_score=100
     srv_host=$(get_server_hostname)
@@ -2957,6 +3262,10 @@ run_security_audit() {
     echo "=============================================================================="
     echo " Server : ${srv_host} (${srv_ip}) | Primary Domain: ${dom}"
     echo "------------------------------------------------------------------------------"
+
+    if (( LOOKBACK_MINUTES > 5 )); then
+        echo " [INFO  +0] Burst limits use LOOKBACK_MINUTES=$LOOKBACK_MINUTES. Check inherited limits before enabling auto-lock."
+    fi
 
     # 1. DNS SPF Record (+15)
     local spf_txt=""
@@ -3076,7 +3385,7 @@ process_brute_force_alerts() {
     local now_str="$5"
 
     local tmp_bf
-    tmp_bf=$(make_safe_tmp "zsm_bf")
+    tmp_bf=$(make_safe_tmp "zsm_bf") || return 1
     awk -F'|' -v thresh="$WARN_AUTH_FAIL_PER_IP" '
         $1 == "FAILIP" && $2 != "" { cnt[$2] += ($3 + 0) }
         END {
@@ -3173,7 +3482,7 @@ maybe_send_daily_summary() {
     top_24h=$(sort -t'|' -k4,4nr "$roll_sum_file" 2>/dev/null | head -n 5 | awk -F'|' '{printf "  - %s: %d msgs / %d rcpts (24h)\n", $1, $4, $5}')
     [[ -z "$top_24h" ]] && top_24h="  (No outbound traffic recorded in last 24h)"
 
-    local tg_msg mail_body
+    local tg_msg mail_body wh_json
     tg_msg=$(cat <<EOF
 <b>[ZIMBRA SPAM MONITOR - DAILY DIGEST]</b>
 <code>==============================</code>
@@ -3199,7 +3508,9 @@ ${top_24h}
 ============================================================
 EOF
 )
-    if dispatch_notifications "daily_${cur_day}" "$tg_msg" "[Zimbra Monitor Digest] ${cur_day} on ${srv_host}" "$mail_body" "$total_queue" ""; then
+    wh_json=$(build_webhook_payload "$mail_body" "$(printf '{"event":"daily_digest","server":"%s","date":"%s","top_senders":"%s"}' \
+        "$(json_escape "$srv_host")" "$cur_day" "$(json_escape "$top_24h")")")
+    if dispatch_notifications "daily_${cur_day}" "$tg_msg" "[Zimbra Monitor Digest] ${cur_day} on ${srv_host}" "$mail_body" "$total_queue" "$wh_json"; then
         printf '%s\n' "$cur_day" > "$marker" 2>/dev/null || true
     fi
 }
@@ -3208,22 +3519,29 @@ EOF
 # MAIN CHECK CYCLE (--run)
 # ==============================================================================
 _RUN_CLEANUP_FILES=()
-_RUN_LOCK_DIR=""
+acquire_monitor_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        printf 'Error: flock is required to coordinate scans and account changes.\n' >&2
+        return 1
+    fi
+    exec 9>"$STATE_DIR/monitor.lock" || return 1
+    flock -n -E 75 9
+}
 
 _cleanup_run_cycle() {
     local f
     for f in "${_RUN_CLEANUP_FILES[@]}"; do
         [[ -n "$f" ]] && rm -f "$f" 2>/dev/null || true
     done
-    if [[ -n "$_RUN_LOCK_DIR" && -d "$_RUN_LOCK_DIR" ]]; then
-        rm -rf "$_RUN_LOCK_DIR" 2>/dev/null || true
-    fi
     exec 9>&- 2>/dev/null || true
 }
 
 run_monitor_cycle() {
     lower_priority_self
-    load_config
+    if ! load_config; then
+        logger -t zimbra-spam-monitor "Scan skipped due to invalid configuration ($CONFIG_FILE)" 2>/dev/null || true
+        return 1
+    fi
     if [[ "$MONITOR_ENABLED" != "true" ]]; then
         return 0
     fi
@@ -3231,37 +3549,19 @@ run_monitor_cycle() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     _TG_SENT_IN_CYCLE=0
     _RUN_CLEANUP_FILES=()
-    _RUN_LOCK_DIR=""
-
-    # Atomic non-blocking process lock: flock on Linux, POSIX mkdir fallback elsewhere
-    local lock_file="$STATE_DIR/monitor.lock"
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$lock_file"
-        if ! flock -n 9; then
-            log_msg "WARN" "Previous scan is still running (flock); skipping cycle."
-            return 0
-        fi
-    else
-        local lock_dir="$STATE_DIR/monitor.lock.d"
-        if ! mkdir "$lock_dir" 2>/dev/null; then
-            local old_pid=""
-            old_pid=$(cat "$lock_dir/pid" 2>/dev/null || echo "")
-            if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
-                log_msg "WARN" "Previous scan (PID $old_pid) is still running; skipping cycle."
-                return 0
-            fi
-            rm -rf "$lock_dir" 2>/dev/null || true
-            if ! mkdir "$lock_dir" 2>/dev/null; then
-                return 0
-            fi
-        fi
-        printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || true
-        _RUN_LOCK_DIR="$lock_dir"
+    local cycle_lock_rc=0
+    acquire_monitor_lock || cycle_lock_rc=$?
+    if (( cycle_lock_rc == 75 )); then
+        log_msg "WARN" "Another scan or account change is in progress; skipping cycle."
+        return 0
     fi
-    trap '_cleanup_run_cycle' EXIT INT TERM
+    (( cycle_lock_rc == 0 )) || return "$cycle_lock_rc"
+    trap '_cleanup_run_cycle' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     resolve_zimbra_settings
-    load_whitelist_cache
+    load_whitelist_cache || return 1
 
     # 1. Retry any previously failed alerts stored in outbox before scanning
     flush_alert_outbox
@@ -3277,7 +3577,15 @@ run_monitor_cycle() {
     now_date=$(date -d "@$now_epoch" '+%Y-%m-%d' 2>/dev/null || date '+%Y-%m-%d')
 
     # Compute history_scan_mins so changing cron schedule never leaves blind gaps in 1h/24h history
-    local history_scan_mins="$LOOKBACK_MINUTES"
+    local history_scan_mins="$LOOKBACK_MINUTES" cron_spec replay_mins=0
+    cron_spec=$(get_cron_minute_spec)
+    if [[ "$cron_spec" =~ ^\*/([1-9][0-9]?)$ ]]; then
+        replay_mins="${BASH_REMATCH[1]}"
+        (( replay_mins > 60 )) && replay_mins=60
+        if (( replay_mins > history_scan_mins )); then
+            history_scan_mins="$replay_mins"
+        fi
+    fi
     local last_run_file="$STATE_DIR/last_run.ts"
     if [[ -f "$last_run_file" ]]; then
         local last_run_ts
@@ -3291,7 +3599,7 @@ run_monitor_cycle() {
     fi
 
     local tmp_log_stats tmp_sys_sum tmp_bkt_stats tmp_qid_map tmp_sasl_fail
-    local tmp_aux_web tmp_aux_auth tmp_q_stats tmp_q_sum tmp_roll_sum tmp_merged
+    local tmp_aux_web tmp_aux_auth tmp_q_stats tmp_q_sum tmp_roll_sum tmp_merged tmp_replay tmp_replay_auth
     tmp_log_stats=$(make_safe_tmp "zsm_log")
     tmp_sys_sum=$(make_safe_tmp "zsm_syssum")
     tmp_bkt_stats=$(make_safe_tmp "zsm_bkt")
@@ -3303,18 +3611,29 @@ run_monitor_cycle() {
     tmp_q_sum=$(make_safe_tmp "zsm_qsum")
     tmp_roll_sum=$(make_safe_tmp "zsm_rsum")
     tmp_merged=$(make_safe_tmp "zsm_merged")
+    tmp_replay=$(make_safe_tmp "zsm_replay")
+    tmp_replay_auth=$(make_safe_tmp "zsm_replay_auth")
     _RUN_CLEANUP_FILES=("$tmp_log_stats" "$tmp_sys_sum" "$tmp_bkt_stats" "$tmp_qid_map" "$tmp_sasl_fail" \
-                        "$tmp_aux_web" "$tmp_aux_auth" "$tmp_q_stats" "$tmp_q_sum" "$tmp_roll_sum" "$tmp_merged")
+                        "$tmp_aux_web" "$tmp_aux_auth" "$tmp_q_stats" "$tmp_q_sum" "$tmp_roll_sum" "$tmp_merged" "$tmp_replay" "$tmp_replay_auth")
 
-    local local_ips awk_bin
+    local local_ips awk_bin log_available="true" queue_available="true"
     local_ips=$(get_local_ips)
-    awk_bin=$(find_awk_bin)
+    awk_bin=$(find_awk_bin) || return 1
 
     # 3. Run single-server aux log reader + main zimbra.log engine + Postfix queue + rolling 1h/24h
     analyze_aux_zimbra_logs "$tmp_aux_web" "$tmp_aux_auth" "$now_epoch" "$local_ips" "$awk_bin"
-    analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum" "$tmp_bkt_stats" "$tmp_qid_map" "$tmp_aux_web" "$tmp_sasl_fail" "$history_scan_mins"
-    analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum"
-    update_and_summarize_rolling_history "$tmp_bkt_stats" "$tmp_roll_sum" "false"
+    if analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum" "$tmp_bkt_stats" "$tmp_qid_map" "$tmp_aux_web" "$tmp_sasl_fail" "$history_scan_mins"; then
+        update_and_summarize_rolling_history "$tmp_bkt_stats" "$tmp_roll_sum" "false" || return 1
+    else
+        log_available="false"
+        : > "$tmp_log_stats"
+        : > "$tmp_qid_map"
+        echo "0|0|0|0" > "$tmp_sys_sum"
+    fi
+    if ! analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum"; then
+        queue_available="false"
+        log_msg "WARN" "Postfix queue unavailable (postqueue missing, failed or timed out)"
+    fi
 
     local sys_summary sys_tot sys_snt sys_def sys_bnc
     sys_summary=$(cat "$tmp_sys_sum" 2>/dev/null || echo "0|0|0|0")
@@ -3324,14 +3643,39 @@ run_monitor_cycle() {
     q_summary=$(cat "$tmp_q_sum" 2>/dev/null || echo "0|0|0|0")
     IFS='|' read -r total_queue active_queue def_queue hold_queue <<< "$q_summary"
 
-    # Merge 5m log metrics + queue live/held + 1h/24h rolling totals + auth-after-fail signals
+    local pending_file="$STATE_DIR/pending_remediation.db" policy_id=""
+    if [[ "$AUTO_LOCK_ON_CRITICAL" == "true" ]]; then
+        policy_id=$(lock_policy_id) || return 1
+    fi
+    [[ -f "$pending_file" ]] || pending_file="/dev/null"
+
+    # On a schedule wider than the burst window, evaluate preceding windows
+    # separately. Queue and authentication data belong to the current snapshot.
+    local window_seconds=$(( LOOKBACK_MINUTES * 60 ))
+    local replay_end replay_from=$(( now_epoch - replay_mins * 60 ))
+    if [[ "$log_available" == "true" ]] && (( replay_mins > LOOKBACK_MINUTES )); then
+        for (( replay_end=now_epoch-window_seconds; replay_end>replay_from; replay_end-=window_seconds )); do
+            ZSM_NOW_EPOCH="$replay_end" analyze_aux_zimbra_logs "$tmp_aux_web" "$tmp_replay_auth" "$replay_end" "$local_ips" "$awk_bin"
+            if ! analyze_zimbra_log "$tmp_replay" "" "" "" "$tmp_aux_web" "" "$LOOKBACK_MINUTES" "$replay_end"; then
+                log_msg "WARN" "Could not scan historical burst window ending at epoch ${replay_end}"
+                continue
+            fi
+            awk -v ending="$replay_end" '{print $0 "|" ending}' "$tmp_replay" >> "$tmp_log_stats" || return 1
+        done
+    fi
+
+    # Merge short-window, queue, rolling totals, authentication and retry state.
     "$awk_bin" -F'|' \
         -v f_log="$tmp_log_stats" \
         -v f_q="$tmp_q_stats" \
         -v f_roll="$tmp_roll_sum" \
-        -v f_auth="$tmp_aux_auth" '
+        -v f_auth="$tmp_aux_auth" -v f_pending="$pending_file" '
     FILENAME == f_log {
         s = $1; if (s == "") next
+        if (NF >= 18) {
+            s = s SUBSEP $18
+            window_end[s] = $18 + 0
+        }
         users[s] = 1
         m[s]=$2; r[s]=$3; ur[s]=$4; ud[s]=$5
         snt[s]=$6; def[s]=$7; bnc[s]=$8
@@ -3350,6 +3694,7 @@ run_monitor_cycle() {
         s = $1; if (s == "") next
         h1m[s] = $2 + 0; h1r[s] = $3 + 0
         d24m[s] = $4 + 0; d24r[s] = $5 + 0
+        h1verifiedm[s] = $6 + 0; h1verifiedr[s] = $7 + 0
         # Only pull user into evaluation if 1h/24h volume is non-trivial (saves loop work)
         if (h1m[s] > 0 || d24m[s] > 0) users[s] = 1
         next
@@ -3361,10 +3706,17 @@ run_monitor_cycle() {
         aaf_cnt[s] = $4 + 0
         next
     }
+    FILENAME == f_pending && ($2 == "lock" || $2 == "flush") && (NF == 4 || NF == 5) {
+        policy[$1] = $5
+        users[$1] = 1
+        op[$1] = $2
+        expires[$1] = $3 + 0
+        attempts[$1] = $4 + 0
+    }
     END {
         for (u in users) {
-            printf "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d|%s|%d|%s|%s\n",
-                u,
+            printf "%s|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%d|%s|%d|%s|%s|%s|%d|%d|%d|%d|%d|%s\n",
+                (window_end[u] ? substr(u, 1, index(u, SUBSEP)-1) : u),
                 m[u]+0, r[u]+0, ur[u]+0, ud[u]+0,
                 snt[u]+0, def[u]+0, bnc[u]+0,
                 ipc[u]+0, ripc[u]+0, spf[u]+0, amv[u]+0, rbl[u]+0,
@@ -3375,25 +3727,35 @@ run_monitor_cycle() {
                 (aaf_ip[u] != "" ? aaf_ip[u] : ""),
                 aaf_cnt[u]+0,
                 (ips[u] != "" ? ips[u] : "queued/unknown"),
-                (tsp[u] != "" ? tsp[u] : "-")
+                (tsp[u] != "" ? tsp[u] : "-"),
+                (op[u] != "" ? op[u] : "-"), expires[u]+0, attempts[u]+0, window_end[u]+0, h1verifiedm[u]+0, h1verifiedr[u]+0, policy[u]
         }
     }
-    ' "$tmp_log_stats" "$tmp_q_stats" "$tmp_roll_sum" "$tmp_aux_auth" \
-        | sort -t'|' -k3,3nr -k14,14nr -k16,16nr > "$tmp_merged"
+    ' "$tmp_log_stats" "$tmp_q_stats" "$tmp_roll_sum" "$tmp_aux_auth" "$pending_file" \
+        | sort -t'|' -k28,28n -k3,3nr -k14,14nr -k16,16nr > "$tmp_merged" || return 1
 
-    local alerts_triggered=0
     local detail_alerts_sent=0
     local locks_performed_in_cycle=0
     local overflow_count=0
     local overflow_lines=""
     local overflow_html=""
+    local overflow_senders=() overflow_severities=()
+    local -A seen_remediation=()
 
-    while IFS='|' read -r sender msgs rcpts uniq_rcpts uniq_doms snt def bnc ip_cnt real_ip_cnt spoof_cnt amavis_cnt rbl_cnt q_cnt q_hold h1_msgs h1_rcpts d24_msgs d24_rcpts s_origin last_sub_ts aaf_ip aaf_cnt s_ips s_tspan; do
+    while IFS='|' read -r sender msgs rcpts uniq_rcpts uniq_doms snt def bnc ip_cnt real_ip_cnt spoof_cnt amavis_cnt rbl_cnt q_cnt q_hold h1_msgs h1_rcpts d24_msgs d24_rcpts s_origin last_sub_ts aaf_ip aaf_cnt s_ips s_tspan retry_op retry_expires retry_attempts previous_window_end h1_verified_msgs h1_verified_rcpts retry_policy; do
         [[ -z "$sender" ]] && continue
 
         # Skip fully whitelisted accounts/domains
         if is_whitelisted "$sender"; then
+            [[ "$retry_op" == "-" ]] || update_pending_remediation "$sender"
             continue
+        fi
+        if [[ "$retry_op" != "-" ]] &&
+            { [[ "$AUTO_LOCK_ON_CRITICAL" != "true" ]] || is_protected_system_account "$sender" ||
+              (( now_epoch >= retry_expires || retry_attempts >= 3 )) ||
+              { [[ "$retry_op" == "flush" ]] && ! is_account_already_locked "$sender"; }; }; then
+            update_pending_remediation "$sender"
+            retry_op="-"
         fi
 
         # Resolve effective thresholds (per-account custom limit if configured in whitelist.conf)
@@ -3414,6 +3776,14 @@ run_monitor_cycle() {
             eff_crit_uniq="$eff_crit_rcpts"
         fi
 
+        local current_policy="${policy_id}:${custom_lim//|/:}"
+        if [[ "$retry_op" == "lock" && "$retry_policy" != "$current_policy" ]]; then
+            log_msg "INFO" "Cancelled pending lock for $sender after a change to detection settings or account limits"
+            update_pending_remediation "$sender" || return 1
+            retry_op="-"
+            retry_attempts=0
+        fi
+
         local failed_cnt=$(( def + bnc ))
         local fail_pct_x10=0
         local fail_pct_str="0.0"
@@ -3424,19 +3794,18 @@ run_monitor_cycle() {
 
         local severity="NORMAL"
         local reasons=""
-        local has_non_spam_crit=0
+        local lock_evidence=0
 
         # Special handling for local-pickup-uid:* (local script / webshell sending with external From)
         if [[ "$sender" == local-pickup-uid:* ]]; then
             if (( msgs >= WARN_PICKUP_EXTERNAL_MESSAGES )); then
                 severity="CRITICAL"
                 reasons="Local Pickup External From (${msgs}>=${WARN_PICKUP_EXTERNAL_MESSAGES})"
-                has_non_spam_crit=1
             fi
         else
             # 1. Messages Sent (5m)
             if (( msgs >= eff_crit_msgs )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"; lock_evidence=1
                 reasons=$(append_reason "$reasons" "Msgs (${msgs}>=${eff_crit_msgs})")
             elif (( msgs >= eff_warn_msgs )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3445,7 +3814,7 @@ run_monitor_cycle() {
 
             # 2. Total Recipients (5m, requires CRIT_MIN_MESSAGES_FOR_BULK to protect single CC/BCC)
             if (( rcpts >= eff_crit_rcpts && msgs >= CRIT_MIN_MESSAGES_FOR_BULK )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"; lock_evidence=1
                 reasons=$(append_reason "$reasons" "Rcpts (${rcpts}>=${eff_crit_rcpts})")
             elif (( rcpts >= eff_warn_rcpts )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3455,7 +3824,7 @@ run_monitor_cycle() {
             # 3. Unique Recipients across External Domains (5m)
             if (( uniq_doms >= MIN_EXTERNAL_DOMAINS_FOR_UNIQUE )); then
                 if (( uniq_rcpts >= eff_crit_uniq && msgs >= CRIT_MIN_MESSAGES_FOR_BULK )); then
-                    severity="CRITICAL"; has_non_spam_crit=1
+                    severity="CRITICAL"; lock_evidence=1
                     reasons=$(append_reason "$reasons" "Unique Rcpts (${uniq_rcpts}>=${eff_crit_uniq})")
                 elif (( uniq_rcpts >= eff_warn_uniq )); then
                     [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3466,7 +3835,7 @@ run_monitor_cycle() {
             # 4. Failed Rate ((Deferred + Bounced + Expired) / Recipients %)
             # Requires CRIT_MIN_MESSAGES_FOR_BULK so 1 single BCC email deferred by a DNS/ISP hiccup stays WARNING
             if (( rcpts >= CRIT_MIN_RECIPIENTS_FOR_FAIL_RATE && msgs >= CRIT_MIN_MESSAGES_FOR_BULK && fail_pct_x10 >= CRIT_FAILED_RATE_PCT * 10 )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"
                 reasons=$(append_reason "$reasons" "Failed Rate (${fail_pct_str}%>=${CRIT_FAILED_RATE_PCT}%)")
             elif (( rcpts >= MIN_RECIPIENTS_FOR_FAIL_RATE && fail_pct_x10 >= WARN_FAILED_RATE_PCT * 10 )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3475,7 +3844,7 @@ run_monitor_cycle() {
 
             # 5. Distinct Source /24 Subnets (Botnet detection, mobile-4G-safe)
             if (( ip_cnt >= CRIT_SOURCE_IPS && msgs >= CRIT_MIN_MESSAGES_FOR_IPS )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"; lock_evidence=1
                 reasons=$(append_reason "$reasons" "Source IPs (${ip_cnt}>=${CRIT_SOURCE_IPS})")
             elif (( ip_cnt >= WARN_SOURCE_IPS && msgs >= WARN_MIN_MESSAGES_FOR_IPS )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3484,7 +3853,7 @@ run_monitor_cycle() {
 
             # 6. External Sender Spoofing (per unique message)
             if (( spoof_cnt >= CRIT_SPOOF_COUNT )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"; lock_evidence=1
                 reasons=$(append_reason "$reasons" "Spoof From (${spoof_cnt}>=${CRIT_SPOOF_COUNT})")
             elif (( spoof_cnt >= WARN_SPOOF_COUNT )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3497,8 +3866,9 @@ run_monitor_cycle() {
             local is_sasl_origin=0
             [[ "$s_origin" == *SASL* ]] && is_sasl_origin=1
             if (( spam_sig >= CRIT_SPAM_SIGNALS )); then
-                if (( is_sasl_origin == 1 || has_non_spam_crit == 1 || spoof_cnt >= WARN_SPOOF_COUNT )); then
+                if (( msgs >= 2 && (is_sasl_origin == 1 || lock_evidence == 1 || spoof_cnt >= WARN_SPOOF_COUNT) )); then
                     severity="CRITICAL"
+                    lock_evidence=1
                 else
                     [[ "$severity" == "NORMAL" ]] && severity="WARNING"
                     reasons=$(append_reason "$reasons" "Local/Forward Safeguard")
@@ -3517,7 +3887,7 @@ run_monitor_cycle() {
                     [[ "$severity" == "NORMAL" ]] && severity="WARNING"
                     reasons=$(append_reason "$reasons" "Leftover Queue (${q_cnt}>=${CRIT_QUEUE_PER_USER})")
                 else
-                    severity="CRITICAL"; has_non_spam_crit=1
+                    severity="CRITICAL"
                     reasons=$(append_reason "$reasons" "Account Queue (${q_cnt}>=${CRIT_QUEUE_PER_USER})")
                 fi
             elif (( q_cnt >= WARN_QUEUE_PER_USER )); then
@@ -3538,7 +3908,8 @@ run_monitor_cycle() {
             fi
 
             if (( h1_msgs >= eff_h1_crit_m )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"
+                (( msgs >= 2 && h1_verified_msgs >= eff_h1_crit_m )) && lock_evidence=1
                 reasons=$(append_reason "$reasons" "1h Msgs (${h1_msgs}>=${eff_h1_crit_m})")
             elif (( h1_msgs >= eff_h1_warn_m )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3546,7 +3917,8 @@ run_monitor_cycle() {
             fi
 
             if (( h1_rcpts >= eff_h1_crit_r && h1_msgs >= CRIT_MIN_MESSAGES_FOR_BULK )); then
-                severity="CRITICAL"; has_non_spam_crit=1
+                severity="CRITICAL"
+                (( msgs >= 2 && h1_verified_rcpts >= eff_h1_crit_r && h1_verified_msgs >= CRIT_MIN_MESSAGES_FOR_BULK )) && lock_evidence=1
                 reasons=$(append_reason "$reasons" "1h Rcpts (${h1_rcpts}>=${eff_h1_crit_r})")
             elif (( h1_rcpts >= eff_h1_warn_r )); then
                 [[ "$severity" == "NORMAL" ]] && severity="WARNING"
@@ -3619,6 +3991,10 @@ run_monitor_cycle() {
                 (( risk_score > 100 )) && risk_score=100
 
                 if (( risk_score >= CRIT_RISK_SCORE && risk_sigs >= 3 && risk_qual_sigs >= 1 )); then
+                    if (( msgs >= CRIT_MIN_MESSAGES_FOR_BULK && (spam_sig >= 2 || spoof_cnt >= 2 || ip_cnt >= CRIT_SOURCE_IPS) )) &&
+                        [[ "$s_origin" == *SASL* || "$s_origin" == "Webmail/SOAP" ]]; then
+                        lock_evidence=1
+                    fi
                     if [[ "$severity" != "CRITICAL" ]]; then
                         severity="CRITICAL"
                         reasons=$(append_reason "$reasons" "Risk Score (${risk_score}/100 >= ${CRIT_RISK_SCORE})")
@@ -3632,49 +4008,112 @@ run_monitor_cycle() {
             fi
         fi
 
+        if [[ "$s_origin" == *"(unverified)" ]]; then
+            lock_evidence=0
+        fi
+
         # Desync self-healing for accounts manually unlocked outside zimbra-spam-monitor (e.g. Zimbra Web UI)
         local need_force_relock="false"
-        if is_account_already_locked "$sender" && (( msgs > 0 && last_sub_ts > 0 )); then
+        if [[ "$s_origin" != *"(unverified)" ]] && is_account_already_locked "$sender" && (( msgs > 0 && last_sub_ts > 0 )); then
             local lock_ep
             lock_ep=$(get_locked_account_epoch "$sender")
             if [[ "$lock_ep" =~ ^[0-9]+$ ]] && (( lock_ep > 0 && last_sub_ts > lock_ep + LOCK_RELOCK_GRACE_SECONDS )); then
-                if [[ "$severity" == "CRITICAL" ]]; then
+                if [[ "$severity" == "CRITICAL" ]] && (( lock_evidence == 1 && msgs >= 2 )); then
                     need_force_relock="true"
+                    # A cache-only retry cannot replace a newly justified lock.
+                    if [[ "$retry_op" == "flush" ]]; then
+                        retry_op="-"
+                        retry_attempts=0
+                    fi
                 else
                     # Account was clearly unlocked externally and is sending normal mail: clear stale lock record
                     remove_locked_account_record "$sender"
+                    if [[ "$retry_op" == "flush" ]]; then
+                        update_pending_remediation "$sender" || return 1
+                        retry_op="-"
+                    fi
                     log_msg "INFO" "Cleared stale lock record for ${sender} (unlocked externally, sending normal traffic)"
                 fi
             fi
         fi
 
+        if [[ "$retry_op" != "-" && "$log_available" == "true" ]] && is_valid_email_account "$sender"; then
+            severity="CRITICAL"
+            reasons=$(append_reason "$reasons" "Pending account remediation (${retry_op})")
+        else
+            retry_op="-"
+        fi
         [[ "$severity" == "NORMAL" ]] && continue
 
         # DECOUPLED REMEDIATION (runs BEFORE cooldown check so failed locks & holds retry every cycle!)
         local action_taken="NOT LOCKED (Active - Alert Only)"
-        local lock_rc=0
-        local held_now=0
+        local lock_rc=0 held_now=0 action_changed="false"
         if [[ "$severity" == "CRITICAL" ]]; then
-            local need_new_lock=0
-            if [[ "$AUTO_LOCK_ON_CRITICAL" == "true" ]] && is_valid_email_account "$sender" && ! is_protected_system_account "$sender"; then
-                if [[ "$need_force_relock" == "true" ]] || ! is_account_already_locked "$sender"; then
-                    need_new_lock=1
-                fi
+            local allow_action="false" next_retry="" expires=$(( now_epoch + 900 ))
+            if [[ "$AUTO_LOCK_ON_CRITICAL" == "true" ]] &&
+                is_valid_email_account "$sender" && ! is_protected_system_account "$sender" &&
+                { (( lock_evidence == 1 && msgs >= 2 )) || [[ "$retry_op" != "-" ]]; }; then
+                allow_action="true"
             fi
-
-            if (( need_new_lock == 1 && MAX_LOCKS_PER_CYCLE > 0 && locks_performed_in_cycle >= MAX_LOCKS_PER_CYCLE )); then
+            if [[ -n "${seen_remediation[$sender]:-}" ]] ||
+                { [[ "$retry_op" == "-" && "$need_force_relock" != "true" ]] && is_account_already_locked "$sender"; }; then
+                if is_account_already_locked "$sender"; then
+                    action_taken=$(format_already_locked_msg "$sender")
+                else
+                    action_taken="NOT LOCKED (Remediation already attempted this cycle)"
+                fi
+            elif [[ "$allow_action" != "true" ]]; then
+                if ! is_valid_email_account "$sender" || is_protected_system_account "$sender" ||
+                    [[ "$AUTO_LOCK_ON_CRITICAL" != "true" ]]; then
+                    action_taken=$(lock_zimbra_account "$sender")
+                else
+                    action_taken="NOT LOCKED (Alert only - insufficient verified submission evidence)"
+                fi
+            elif (( MAX_LOCKS_PER_CYCLE > 0 && locks_performed_in_cycle >= MAX_LOCKS_PER_CYCLE )); then
                 action_taken="NOT LOCKED (Safety cap: MAX_LOCKS_PER_CYCLE=${MAX_LOCKS_PER_CYCLE} reached - check for outage)"
-                log_msg "WARN" "Skipped auto-lock for ${sender}: MAX_LOCKS_PER_CYCLE (${MAX_LOCKS_PER_CYCLE}) reached in this cycle"
+                log_msg "WARN" "Skipped remediation for ${sender}: MAX_LOCKS_PER_CYCLE reached"
             else
-                action_taken=$(lock_zimbra_account "$sender" "$need_force_relock") || lock_rc=$?
-                if (( need_new_lock == 1 && lock_rc == 0 )); then
-                    locks_performed_in_cycle=$(( locks_performed_in_cycle + 1 ))
+                seen_remediation["$sender"]=1
+                locks_performed_in_cycle=$(( locks_performed_in_cycle + 1 ))
+                action_changed="true"
+                if [[ "$retry_op" == "flush" ]]; then
+                    if [[ "$FLUSH_CACHE_ON_LOCK" != "true" ]]; then
+                        action_taken="LOCKED (Cache flush disabled)"
+                    elif zmprov_account_action "flush" "$sender"; then
+                        action_taken="LOCKED (Cache flush retry succeeded)"
+                    else
+                        action_taken="LOCKED (Cache flush retry failed)"
+                        next_retry="flush"
+                    fi
+                else
+                    action_taken=$(lock_zimbra_account "$sender" "$need_force_relock") || lock_rc=$?
+                    case "$lock_rc" in
+                        0) ;;
+                        10) next_retry="flush" ;;
+                        *) next_retry="lock" ;;
+                    esac
+                fi
+                if [[ -n "$next_retry" ]]; then
+                    if [[ "$retry_op" != "-" ]]; then
+                        expires="$retry_expires"
+                    fi
+                    update_pending_remediation "$sender" "$next_retry" "$expires" "$(( retry_attempts + 1 ))" "$current_policy" || true
+                    log_msg "WARN" "${sender}: ${action_taken}"
+                else
+                    update_pending_remediation "$sender" || true
                 fi
             fi
 
-            held_now=$(hold_sender_queue "$sender" "$tmp_qid_map" "false")
-            if [[ "$held_now" =~ ^[0-9]+$ ]] && (( held_now > 0 )); then
-                action_taken="${action_taken} | Held ${held_now} queued"
+            if [[ "$allow_action" == "true" && "$queue_available" == "true" && "$AUTO_HOLD_QUEUE_ON_CRITICAL" == "true" &&
+                "$action_taken" != *"Safety cap:"* ]] && (( lock_rc == 0 || lock_rc == 10 )) &&
+                is_account_already_locked "$sender"; then
+                if held_now=$(hold_sender_queue "$sender" "$tmp_qid_map" "false"); then
+                    if [[ "$held_now" =~ ^[0-9]+$ ]] && (( held_now > 0 )); then
+                        action_taken="${action_taken} | Hold requested for ${held_now} queued"
+                    fi
+                else
+                    action_taken="${action_taken} | Hold failed; verify queue"
+                fi
             fi
             # Record attacker IPs passively to attacker_ips.log (zero OS firewall mutation)
             if [[ "$s_ips" != "webmail/local" && "$s_ips" != "queued/unknown" ]]; then
@@ -3687,17 +4126,19 @@ run_monitor_cycle() {
             action_taken=$(format_already_locked_msg "$sender")
         fi
 
-        alerts_triggered=$(( alerts_triggered + 1 ))
-
         # Notification Cooldown check (bypassed on RE-LOCKED persistent session / re-compromise)
-        if [[ "$need_force_relock" != "true" ]] && ! should_send_alert "$sender" "$severity"; then
+        if [[ "$need_force_relock" != "true" && "$action_changed" != "true" ]] && ! should_send_alert "$sender" "$severity"; then
             log_msg "INFO" "Cooldown active; skipping duplicate alert for $sender [$severity] (state: $action_taken)"
             continue
         fi
 
         local spam_time_str="$now_str"
         if [[ -n "$s_tspan" && "$s_tspan" != "-" ]]; then
-            spam_time_str="${now_date} (${s_tspan})"
+            local window_date="$now_date"
+            if (( previous_window_end > 0 )); then
+                window_date=$(date -d "@$previous_window_end" '+%Y-%m-%d')
+            fi
+            spam_time_str="${window_date} (${s_tspan})"
         fi
 
         local ip_display="$s_ips"
@@ -3714,13 +4155,18 @@ run_monitor_cycle() {
 
         log_msg "$severity" "Spam detected: user=$sender | origin=$s_origin | score=${risk_score:-0}/100 | reason=[$reasons_disp] | msgs=$msgs (1h=$h1_msgs) | rcpts=$rcpts ($uniq_rcpts uniq) | fail=${fail_pct_str}% | queue=$q_cnt (hold=$q_hold) | action=$action_taken"
 
-        local gjson
-        gjson=$(printf '{"version":"%s","event":"spam_alert","severity":"%s","server":"%s","server_ip":"%s","alert_time":"%s","spam_time":"%s","sender":"%s","origin":"%s","account_state":"%s","risk_score":%d,"source_ips":"%s","reasons":"%s","metrics":{"msgs_5m":%d,"rcpts_5m":%d,"uniq_rcpts_5m":%d,"uniq_doms_5m":%d,"sent_5m":%d,"deferred_5m":%d,"bounced_5m":%d,"failed_pct":"%s","msgs_1h":%d,"rcpts_1h":%d,"msgs_24h":%d,"amavis":%d,"spoof":%d,"rbl":%d,"queue_live":%d,"queue_hold":%d}}' \
+        local gjson legacy_metrics=""
+        if (( LOOKBACK_MINUTES == 5 )); then
+            legacy_metrics=$(printf ',"msgs_5m":%d,"rcpts_5m":%d,"uniq_rcpts_5m":%d,"uniq_doms_5m":%d,"sent_5m":%d,"deferred_5m":%d,"bounced_5m":%d' \
+                "$msgs" "$rcpts" "$uniq_rcpts" "$uniq_doms" "$snt" "$def" "$bnc")
+        fi
+        gjson=$(printf '{"version":"%s","event":"spam_alert","severity":"%s","server":"%s","server_ip":"%s","alert_time":"%s","spam_time":"%s","sender":"%s","origin":"%s","account_state":"%s","risk_score":%d,"source_ips":"%s","reasons":"%s","window_minutes":%d,"window_end_epoch":%d,"queue_available":%s,"metrics":{"msgs":%d,"rcpts":%d,"uniq_rcpts":%d,"uniq_doms":%d,"sent":%d,"deferred":%d,"bounced":%d%s,"failed_pct":"%s","msgs_1h":%d,"rcpts_1h":%d,"msgs_24h":%d,"amavis":%d,"spoof":%d,"rbl":%d,"queue_live":%d,"queue_hold":%d}}' \
             "$VERSION" "$severity" "$(json_escape "$srv_host")" "$(json_escape "$srv_ip")" \
             "$(json_escape "$now_str")" "$(json_escape "$spam_time_str")" "$(json_escape "$sender")" \
             "$(json_escape "$s_origin")" "$(json_escape "$action_taken")" "${risk_score:-0}" \
             "$(json_escape "$ip_display")" "$(json_escape "$reasons_disp")" \
-            "$msgs" "$rcpts" "$uniq_rcpts" "$uniq_doms" "$snt" "$def" "$bnc" "$fail_pct_str" \
+            "$LOOKBACK_MINUTES" "$(( previous_window_end ? previous_window_end : now_epoch ))" "$queue_available" \
+            "$msgs" "$rcpts" "$uniq_rcpts" "$uniq_doms" "$snt" "$def" "$bnc" "$legacy_metrics" "$fail_pct_str" \
             "$h1_msgs" "$h1_rcpts" "$d24_msgs" "$amavis_cnt" "$spoof_cnt" "$rbl_cnt" "$q_cnt" "$q_hold")
         log_json_event "$gjson"
 
@@ -3729,7 +4175,8 @@ run_monitor_cycle() {
             overflow_count=$(( overflow_count + 1 ))
             overflow_lines="${overflow_lines}  - [${severity}] ${sender} (${msgs} msgs / ${rcpts} rcpts | Q:${q_cnt} | ${action_taken})"$'\n'
             overflow_html="${overflow_html}  - <b>[${severity}]</b> <code>$(html_escape "$sender")</code> (${msgs}m/${rcpts}r | ${action_taken:0:24})"$'\n'
-            record_alert_state "$sender" "$severity"
+            overflow_senders+=("$sender")
+            overflow_severities+=("$severity")
             continue
         fi
 
@@ -3820,8 +4267,9 @@ EOF
         wh_json=$(build_webhook_payload "$mail_body" "$gjson")
 
         # Record cooldown after dispatching (failed channels are queued in outbox for retry)
-        dispatch_notifications "alert_${sender}_${severity}" "$tg_msg" "$mail_subj" "$mail_body" "$total_queue" "$wh_json" || true
-        record_alert_state "$sender" "$severity"
+        if dispatch_notifications "alert_${sender}_${severity}" "$tg_msg" "$mail_subj" "$mail_body" "$total_queue" "$wh_json"; then
+            record_alert_state "$sender" "$severity"
+        fi
         detail_alerts_sent=$(( detail_alerts_sent + 1 ))
 
     done < "$tmp_merged"
@@ -3849,14 +4297,21 @@ Additional accounts triggered (detailed alerts capped at ${MAX_ALERTS_PER_CYCLE}
 ${overflow_lines}============================================================
 EOF
 )
-        dispatch_notifications "overflow_${now_epoch}" "$ov_tg" "[Zimbra Spam Summary] +${overflow_count} more account(s) on ${srv_host}" "$ov_mail" "$total_queue" "" || true
+        local ov_wh idx
+        ov_wh=$(build_webhook_payload "$ov_mail" "$(printf '{"event":"spam_overflow","server":"%s","count":%d,"summary":"%s"}' \
+            "$(json_escape "$srv_host")" "$overflow_count" "$(json_escape "$overflow_lines")")")
+        if dispatch_notifications "overflow_${now_epoch}" "$ov_tg" "[Zimbra Spam Summary] +${overflow_count} more account(s) on ${srv_host}" "$ov_mail" "$total_queue" "$ov_wh"; then
+            for idx in "${!overflow_senders[@]}"; do
+                record_alert_state "${overflow_senders[idx]}" "${overflow_severities[idx]}"
+            done
+        fi
     fi
 
     # 4. Consolidated Brute-Force Summary (from audit.log + zimbra.log SASL fails)
     process_brute_force_alerts "$tmp_aux_auth" "$tmp_sasl_fail" "$srv_host" "$srv_ip" "$now_str"
 
-    # 5. System-Wide Queue Warning (only when no per-account spam alert already fired)
-    if (( total_queue >= WARN_TOTAL_QUEUE )) && (( alerts_triggered == 0 )); then
+    # 5. System-wide queue health has its own alert cooldown.
+    if [[ "$queue_available" == "true" ]] && (( total_queue >= WARN_TOTAL_QUEUE )); then
         if should_send_alert "__SYSTEM_TOTAL_QUEUE__" "WARNING"; then
             local q_tg_msg q_mail_body q_gjson q_wh_json
             q_tg_msg=$(cat <<EOF
@@ -3910,22 +4365,25 @@ EOF
     maybe_send_daily_summary "$tmp_roll_sum" "$srv_host" "$srv_ip" "$total_queue"
     trim_attacker_ip_log
 
-    printf '%s\n' "$now_epoch" > "$last_run_file" 2>/dev/null || true
+    if [[ "$log_available" == "true" ]]; then
+        printf '%s\n' "$now_epoch" > "$last_run_file" || return 1
+    fi
     _cleanup_run_cycle
     trap - EXIT INT TERM
+    [[ "$log_available" == "true" ]]
 }
 
 # ==============================================================================
 # STATUS DASHBOARD, TEST ALERT & UNLOCK COMMANDS
 # ==============================================================================
 show_status() {
-    load_config
+    load_config || return 1
     resolve_zimbra_settings
 
     local now_epoch="${ZSM_NOW_EPOCH:-$(date +%s)}"
     local local_ips awk_bin
     local_ips=$(get_local_ips)
-    awk_bin=$(find_awk_bin)
+    awk_bin=$(find_awk_bin) || return 1
 
     local tmp_log_stats tmp_sys_sum tmp_bkt_stats tmp_aux_web tmp_aux_auth tmp_q_stats tmp_q_sum tmp_roll_sum
     tmp_log_stats=$(make_safe_tmp "zsm_st_log")
@@ -3938,8 +4396,9 @@ show_status() {
     tmp_roll_sum=$(make_safe_tmp "zsm_st_roll")
 
     analyze_aux_zimbra_logs "$tmp_aux_web" "$tmp_aux_auth" "$now_epoch" "$local_ips" "$awk_bin"
-    analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum" "$tmp_bkt_stats" "" "$tmp_aux_web" "" "$LOOKBACK_MINUTES"
-    analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum"
+    local log_available="true" queue_available="true"
+    analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum" "$tmp_bkt_stats" "" "$tmp_aux_web" "" "$LOOKBACK_MINUTES" || log_available="false"
+    analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum" || queue_available="false"
     update_and_summarize_rolling_history "$tmp_bkt_stats" "$tmp_roll_sum" "true"
 
     local sys_summary sys_tot sys_snt sys_def sys_bnc
@@ -3985,8 +4444,16 @@ show_status() {
     echo " Monitor Status  : ${MONITOR_ENABLED} | Range: ${LOOKBACK_MINUTES}m | Cooldown: ${ALERT_COOLDOWN_MINUTES}m | Auto-Lock: ${AUTO_LOCK_ON_CRITICAL}"
     echo " Alert Channels  : TG=${tg_stat} | Mail=${EMAIL_ENABLED} (${RESOLVED_EMAIL_TO}) | Webhook=${wh_stat} | Outbox=${outbox_cnt}"
     echo " Locked Accounts : ${locked_cnt} (${locked_preview})"
-    echo " System Outbound : ${sys_tot} emails (Sent: ${sys_snt} | Deferred: ${sys_def} | Bounced: ${sys_bnc})"
-    echo " Postfix Queue   : ${total_queue} emails (Active: ${active_queue} | Deferred: ${def_queue} | Hold: ${hold_queue})"
+    if [[ "$log_available" == "true" ]]; then
+        echo " System Outbound : ${sys_tot} emails (Sent: ${sys_snt} | Deferred: ${sys_def} | Bounced: ${sys_bnc})"
+    else
+        echo " System Outbound : Unavailable (unable to read Zimbra log)"
+    fi
+    if [[ "$queue_available" == "true" ]]; then
+        echo " Postfix Queue   : ${total_queue} emails (Active: ${active_queue} | Deferred: ${def_queue} | Hold: ${hold_queue})"
+    else
+        echo " Postfix Queue   : Unavailable (postqueue missing, failed or timed out)"
+    fi
     echo "------------------------------------------------------------------------------"
     printf " %-26s | %-5s | %-13s | %-6s | %-3s | %-10s\n" "SENDER (${LOOKBACK_MINUTES}m)" "MSGS" "RCPTS (UNIQ)" "FAIL%" "IPs" "SPAM/SPOOF"
     echo "------------------------------------------------------------------------------"
@@ -4002,7 +4469,7 @@ show_status() {
             local sig_col="$(( amv + rbl )) / ${spf}"
             printf " %-26s | %-5s | %-13s | %-6s | %-3s | %-10s\n" "$s" "$m" "$rcpt_col" "$fp_str" "$ipc" "$sig_col"
         done
-    else
+    elif [[ "$log_available" == "true" ]]; then
         echo " (No outbound email traffic in the last ${LOOKBACK_MINUTES} minutes)"
     fi
     echo "------------------------------------------------------------------------------"
@@ -4013,7 +4480,7 @@ show_status() {
             local qcol="${ql} (${qh})"
             printf " %-32s | %-12s | %-28s\n" "$u" "$qcol" "$qr"
         done
-    else
+    elif [[ "$queue_available" == "true" ]]; then
         echo " (Mail queue is clean)"
     fi
     echo "=============================================================================="
@@ -4022,7 +4489,7 @@ show_status() {
 }
 
 run_test_alert() {
-    load_config
+    load_config || return 1
     resolve_zimbra_settings
     local srv_host srv_ip now_str
     srv_host=$(get_server_hostname)
@@ -4035,8 +4502,10 @@ run_test_alert() {
     tmp_q_stats=$(make_safe_tmp "zsm_tst_q")
     tmp_q_sum=$(make_safe_tmp "zsm_tst_qsum")
 
-    analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum"
-    analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum"
+    analyze_zimbra_log "$tmp_log_stats" "$tmp_sys_sum" ||
+        echo " [WARN] Zimbra log unavailable during notification test."
+    analyze_postfix_queue "$tmp_q_stats" "$tmp_q_sum" ||
+        echo " [WARN] Postfix queue unavailable during notification test."
 
     local sys_summary sys_tot sys_snt sys_def sys_bnc
     sys_summary=$(cat "$tmp_sys_sum" 2>/dev/null || echo "0|0|0|0")
@@ -4050,7 +4519,8 @@ run_test_alert() {
 
     echo "Sending test alert from ${srv_host} (${srv_ip})..."
     echo " - Config File      : ${CONFIG_FILE}"
-    echo " - Check Interval   : ${LOOKBACK_MINUTES} mins (Cooldown: ${ALERT_COOLDOWN_MINUTES} mins)"
+    echo " - Check Interval   : $(get_current_cron_interval)"
+    echo " - Burst Window     : ${LOOKBACK_MINUTES} mins (Cooldown: ${ALERT_COOLDOWN_MINUTES} mins)"
     echo " - Telegram Enabled : ${TELEGRAM_ENABLED} (Chat ID: ${TELEGRAM_CHAT_ID:-Not set})"
     echo " - Email Enabled    : ${EMAIL_ENABLED} (Recipient: ${RESOLVED_EMAIL_TO})"
     echo " - Webhook Enabled  : ${WEBHOOK_ENABLED} (Format: ${WEBHOOK_FORMAT})"
@@ -4135,7 +4605,7 @@ EOF
     return $(( tg_rc + mail_rc + wh_rc ))
 }
 
-unlock_account() {
+unlock_account() (
     local target="$1"
     if [[ -z "$target" ]]; then
         echo "Usage: zimbra-spam-monitor --unlock <email@domain.com>"
@@ -4145,7 +4615,11 @@ unlock_account() {
         echo "Error: Invalid email address format: ${target}"
         return 1
     fi
-    load_config
+    load_config || return 1
+    if ! acquire_monitor_lock; then
+        echo "Error: Could not acquire the monitor lock. Retry after the current scan or account change."
+        return 1
+    fi
     echo "Unlocking Zimbra account ${target}..."
     zmprov_account_action "unlock" "$target"
     local rc=$?
@@ -4156,24 +4630,33 @@ unlock_account() {
         echo "Error: Failed to unlock ${target} via zmprov (rc=${rc})."
         return 1
     fi
-    if [[ "$FLUSH_CACHE_ON_LOCK" == "true" ]]; then
-        zmprov_account_action "flush" "$target" || true
+    if ! update_pending_remediation "${target,,}" || ! clear_alert_state "$target"; then
+        echo "Error: Account activated, but monitor state could not be cleared."
+        return 1
     fi
-    clear_alert_state "$target"
+    if [[ "$FLUSH_CACHE_ON_LOCK" == "true" ]] && ! zmprov_account_action "flush" "$target"; then
+        echo "[WARN] Account activated, but the account cache flush failed."
+        log_msg "WARN" "Cache flush after manual unlock failed for ${target}"
+    fi
     log_msg "INFO" "Admin unlocked account $target, cleared cooldown & rolling history, and recorded unlock cutoff timestamp"
     echo "[OK] Account ${target} is now 'active'. Alert cooldown, 1h/24h history cleared, and prior logs ignored."
-}
+)
 
 # ==============================================================================
 # CRON SCHEDULE MANAGEMENT (/etc/cron.d/zimbra-spam-monitor)
 # ==============================================================================
+get_cron_minute_spec() {
+    [[ -f "$CRON_FILE" ]] || return 0
+    awk '/zimbra-spam-monitor[[:space:]]+--run/ && !/^[[:space:]]*#/ {print $1; exit}' "$CRON_FILE"
+}
+
 get_current_cron_interval() {
     if [[ ! -f "$CRON_FILE" ]]; then
         echo "Not configured"
         return
     fi
     local spec
-    spec=$(awk '/zimbra-spam-monitor/ && !/^[[:space:]]*#/ {print $1; exit}' "$CRON_FILE" 2>/dev/null || true)
+    spec=$(get_cron_minute_spec)
     if [[ -z "$spec" ]]; then
         echo "Paused"
         return
@@ -4339,7 +4822,7 @@ ui_msg_box() {
 # ------------------------------------------------------------------------------
 submenu_telegram() {
     while true; do
-        load_config
+        load_config || return 1
         local st_label="ON"
         [[ "$TELEGRAM_ENABLED" != "true" ]] && st_label="OFF"
         local tok_mask="<Not set>"
@@ -4384,7 +4867,7 @@ submenu_telegram() {
 # ------------------------------------------------------------------------------
 submenu_email() {
     while true; do
-        load_config
+        load_config || return 1
         resolve_zimbra_settings
         local st_label="ON"
         [[ "$EMAIL_ENABLED" != "true" ]] && st_label="OFF"
@@ -4443,7 +4926,7 @@ submenu_email() {
 # ------------------------------------------------------------------------------
 submenu_webhook() {
     while true; do
-        load_config
+        load_config || return 1
         local st_label="ON"
         [[ "$WEBHOOK_ENABLED" != "true" ]] && st_label="OFF"
         local url_mask="<Not set>"
@@ -4487,7 +4970,7 @@ submenu_webhook() {
 # ------------------------------------------------------------------------------
 submenu_notifications() {
     while true; do
-        load_config
+        load_config || return 1
         resolve_zimbra_settings
 
         local tg_badge="ON"
@@ -4529,6 +5012,8 @@ submenu_notifications() {
 apply_email_volume_limits() {
     local w_rcpt="$1"
     local c_rcpt="$2"
+    shift 2
+    [[ "$w_rcpt" =~ ^[1-9][0-9]{0,8}$ && "$c_rcpt" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
     local w_uniq=$(( (w_rcpt * 80) / 100 ))
     local c_uniq=$(( (c_rcpt * 80) / 100 ))
     local w_msgs=$(( (w_rcpt * 60) / 100 ))
@@ -4538,17 +5023,18 @@ apply_email_volume_limits() {
     (( w_msgs < 10 )) && w_msgs=10
     (( c_msgs < 20 )) && c_msgs=20
 
-    update_cfg_num "WARN_RECIPIENTS" "$w_rcpt"
-    update_cfg_num "CRIT_RECIPIENTS" "$c_rcpt"
-    update_cfg_num "WARN_UNIQUE_RECIPIENTS" "$w_uniq"
-    update_cfg_num "CRIT_UNIQUE_RECIPIENTS" "$c_uniq"
-    update_cfg_num "WARN_MESSAGES_SENT" "$w_msgs"
-    update_cfg_num "CRIT_MESSAGES_SENT" "$c_msgs"
+    update_cfg_num WARN_RECIPIENTS "$w_rcpt" CRIT_RECIPIENTS "$c_rcpt" \
+        WARN_UNIQUE_RECIPIENTS "$w_uniq" CRIT_UNIQUE_RECIPIENTS "$c_uniq" \
+        WARN_MESSAGES_SENT "$w_msgs" CRIT_MESSAGES_SENT "$c_msgs" "$@"
+}
+
+limit_update_failed() {
+    ui_msg_box "LIMITS NOT SAVED" "Check that WARN is below CRITICAL, the numbers are in range and the configuration is writable."
 }
 
 submenu_thresholds() {
     while true; do
-        load_config
+        load_config || return 1
         local cur_cron
         cur_cron=$(get_current_cron_interval)
 
@@ -4562,8 +5048,8 @@ submenu_thresholds() {
             "2" "Check Schedule     : ${cur_cron} (Log Range: ${LOOKBACK_MINUTES}m)" \
             "3" "Repeat Cooldown    : ${ALERT_COOLDOWN_MINUTES} mins" \
             "4" "Email Limit (${LOOKBACK_MINUTES}m)   : Warn >= ${WARN_RECIPIENTS} | Lock >= ${CRIT_RECIPIENTS}" \
-            "5" "Failed Rate (%)    : Warn >= ${WARN_FAILED_RATE_PCT}% | Lock >= ${CRIT_FAILED_RATE_PCT}%" \
-            "6" "Queue Limit / User : Warn >= ${WARN_QUEUE_PER_USER} | Lock >= ${CRIT_QUEUE_PER_USER}" \
+            "5" "Failed Rate (%)    : Warn >= ${WARN_FAILED_RATE_PCT}% | Critical >= ${CRIT_FAILED_RATE_PCT}%" \
+            "6" "Queue Limit / User : Warn >= ${WARN_QUEUE_PER_USER} | Critical >= ${CRIT_QUEUE_PER_USER}" \
             "7" "Hourly Limit (1h)  : Warn >= ${WARN_HOURLY_MESSAGES} | Lock >= ${CRIT_HOURLY_MESSAGES} msgs" \
             "8" "Risk Score Engine  : ${risk_label} (Warn >= ${WARN_RISK_SCORE} | Lock >= ${CRIT_RISK_SCORE})" \
             "0" "Back")
@@ -4580,33 +5066,24 @@ submenu_thresholds() {
                     "0" "Cancel")
                 case "$p_sel" in
                     1)
-                        apply_email_volume_limits 50 100
-                        update_cfg_num "WARN_QUEUE_PER_USER" 25
-                        update_cfg_num "CRIT_QUEUE_PER_USER" 60
-                        update_cfg_num "WARN_HOURLY_MESSAGES" 150
-                        update_cfg_num "CRIT_HOURLY_MESSAGES" 300
-                        update_cfg_num "WARN_HOURLY_RECIPIENTS" 250
-                        update_cfg_num "CRIT_HOURLY_RECIPIENTS" 500
+                        apply_email_volume_limits 50 100 \
+                            WARN_QUEUE_PER_USER 25 CRIT_QUEUE_PER_USER 60 \
+                            WARN_HOURLY_MESSAGES 150 CRIT_HOURLY_MESSAGES 300 \
+                            WARN_HOURLY_RECIPIENTS 250 CRIT_HOURLY_RECIPIENTS 500 || { limit_update_failed; continue; }
                         ui_msg_box "PRESET APPLIED" "Applied STRICT profile (Warn >= 50 | Lock >= 100 emails in ${LOOKBACK_MINUTES}m)."
                         ;;
                     2)
-                        apply_email_volume_limits 100 200
-                        update_cfg_num "WARN_QUEUE_PER_USER" 40
-                        update_cfg_num "CRIT_QUEUE_PER_USER" 100
-                        update_cfg_num "WARN_HOURLY_MESSAGES" 300
-                        update_cfg_num "CRIT_HOURLY_MESSAGES" 600
-                        update_cfg_num "WARN_HOURLY_RECIPIENTS" 500
-                        update_cfg_num "CRIT_HOURLY_RECIPIENTS" 1000
+                        apply_email_volume_limits 100 200 \
+                            WARN_QUEUE_PER_USER 40 CRIT_QUEUE_PER_USER 100 \
+                            WARN_HOURLY_MESSAGES 300 CRIT_HOURLY_MESSAGES 600 \
+                            WARN_HOURLY_RECIPIENTS 500 CRIT_HOURLY_RECIPIENTS 1000 || { limit_update_failed; continue; }
                         ui_msg_box "PRESET APPLIED" "Applied NORMAL profile (Warn >= 100 | Lock >= 200 emails in ${LOOKBACK_MINUTES}m)."
                         ;;
                     3)
-                        apply_email_volume_limits 200 400
-                        update_cfg_num "WARN_QUEUE_PER_USER" 80
-                        update_cfg_num "CRIT_QUEUE_PER_USER" 200
-                        update_cfg_num "WARN_HOURLY_MESSAGES" 600
-                        update_cfg_num "CRIT_HOURLY_MESSAGES" 1200
-                        update_cfg_num "WARN_HOURLY_RECIPIENTS" 1000
-                        update_cfg_num "CRIT_HOURLY_RECIPIENTS" 2000
+                        apply_email_volume_limits 200 400 \
+                            WARN_QUEUE_PER_USER 80 CRIT_QUEUE_PER_USER 200 \
+                            WARN_HOURLY_MESSAGES 600 CRIT_HOURLY_MESSAGES 1200 \
+                            WARN_HOURLY_RECIPIENTS 1000 CRIT_HOURLY_RECIPIENTS 2000 || { limit_update_failed; continue; }
                         ui_msg_box "PRESET APPLIED" "Applied HIGH-VOLUME profile (Warn >= 200 | Lock >= 400 emails in ${LOOKBACK_MINUTES}m)."
                         ;;
                 esac
@@ -4614,56 +5091,56 @@ submenu_thresholds() {
             2)
                 local s_sel
                 s_sel=$(ui_select_menu "CHECK SCHEDULE (CRON & LOG TIME RANGE)" \
-                    "Select how often Linux Cron checks Zimbra logs:" \
-                    "1" "Every 1 min   (Check last 5 mins)" \
-                    "2" "Every 2 mins  (Check last 5 mins)" \
-                    "3" "Every 5 mins  (Check last 5 mins - Recommended)" \
-                    "4" "Every 10 mins (Check last 10 mins)" \
-                    "5" "Every 15 mins (Check last 15 mins)" \
-                    "6" "Every 30 mins (Check last 30 mins)" \
+                    "Select the cron interval. Burst thresholds still use ${LOOKBACK_MINUTES}-minute windows." \
+                    "1" "Every 1 min" \
+                    "2" "Every 2 mins" \
+                    "3" "Every 5 mins (Recommended)" \
+                    "4" "Every 10 mins" \
+                    "5" "Every 15 mins" \
+                    "6" "Every 30 mins" \
                     "7" "Pause Cron Schedule" \
                     "0" "Cancel")
                 case "$s_sel" in
-                    1) set_cron_interval_minutes "1";  update_cfg_num "LOOKBACK_MINUTES" 5 ;;
-                    2) set_cron_interval_minutes "2";  update_cfg_num "LOOKBACK_MINUTES" 5 ;;
-                    3) set_cron_interval_minutes "5";  update_cfg_num "LOOKBACK_MINUTES" 5 ;;
-                    4) set_cron_interval_minutes "10"; update_cfg_num "LOOKBACK_MINUTES" 10 ;;
-                    5) set_cron_interval_minutes "15"; update_cfg_num "LOOKBACK_MINUTES" 15 ;;
-                    6) set_cron_interval_minutes "30"; update_cfg_num "LOOKBACK_MINUTES" 30 ;;
+                    1) set_cron_interval_minutes "1" ;;
+                    2) set_cron_interval_minutes "2" ;;
+                    3) set_cron_interval_minutes "5" ;;
+                    4) set_cron_interval_minutes "10" ;;
+                    5) set_cron_interval_minutes "15" ;;
+                    6) set_cron_interval_minutes "30" ;;
                     7) set_cron_interval_minutes "disable" ;;
                 esac
                 ;;
             3)
                 w_val=$(ui_input_box "REPEAT COOLDOWN (MINUTES)" "Minutes to wait before repeating the same alert for 1 user:" "$ALERT_COOLDOWN_MINUTES")
-                [[ "$w_val" =~ ^[0-9]+$ ]] && update_cfg_num "ALERT_COOLDOWN_MINUTES" "$w_val"
+                [[ -z "$w_val" ]] || update_cfg_num ALERT_COOLDOWN_MINUTES "$w_val" || limit_update_failed
                 ;;
             4)
                 w_val=$(ui_input_box "WARNING EMAIL LIMIT (${LOOKBACK_MINUTES}m)" "Emails in ${LOOKBACK_MINUTES}m to send WARNING alert:" "$WARN_RECIPIENTS")
                 cr_val=$(ui_input_box "CRITICAL LOCK LIMIT (${LOOKBACK_MINUTES}m)" "Emails in ${LOOKBACK_MINUTES}m to trigger CRITICAL & Lock:" "$CRIT_RECIPIENTS")
-                if [[ "$w_val" =~ ^[0-9]+$ && "$cr_val" =~ ^[0-9]+$ ]]; then
-                    apply_email_volume_limits "$w_val" "$cr_val"
-                fi
+                [[ -z "$w_val" || -z "$cr_val" ]] || apply_email_volume_limits "$w_val" "$cr_val" || limit_update_failed
                 ;;
             5)
                 w_val=$(ui_input_box "WARNING FAILED RATE (%)" "Failed rate % (1-100) to send WARNING:" "$WARN_FAILED_RATE_PCT")
-                [[ "$w_val" =~ ^[0-9]+$ ]] && update_cfg_num "WARN_FAILED_RATE_PCT" "$w_val"
                 cr_val=$(ui_input_box "CRITICAL FAILED RATE (%)" "Failed rate % (1-100) to trigger CRITICAL:" "$CRIT_FAILED_RATE_PCT")
-                [[ "$cr_val" =~ ^[0-9]+$ ]] && update_cfg_num "CRIT_FAILED_RATE_PCT" "$cr_val"
+                [[ -z "$w_val" || -z "$cr_val" ]] || \
+                    update_cfg_num WARN_FAILED_RATE_PCT "$w_val" CRIT_FAILED_RATE_PCT "$cr_val" || limit_update_failed
                 ;;
             6)
                 w_val=$(ui_input_box "WARNING QUEUE LIMIT" "Queued emails for 1 user to send WARNING:" "$WARN_QUEUE_PER_USER")
-                [[ "$w_val" =~ ^[0-9]+$ ]] && update_cfg_num "WARN_QUEUE_PER_USER" "$w_val"
                 cr_val=$(ui_input_box "CRITICAL QUEUE LIMIT" "Queued emails for 1 user to trigger CRITICAL:" "$CRIT_QUEUE_PER_USER")
-                [[ "$cr_val" =~ ^[0-9]+$ ]] && update_cfg_num "CRIT_QUEUE_PER_USER" "$cr_val"
+                [[ -z "$w_val" || -z "$cr_val" ]] || \
+                    update_cfg_num WARN_QUEUE_PER_USER "$w_val" CRIT_QUEUE_PER_USER "$cr_val" || limit_update_failed
                 ;;
             7)
                 w_val=$(ui_input_box "1-HOUR WARNING MESSAGES" "Messages in 1 hour to send WARNING:" "$WARN_HOURLY_MESSAGES")
                 cr_val=$(ui_input_box "1-HOUR CRITICAL LOCK MESSAGES" "Messages in 1 hour to trigger CRITICAL & Lock:" "$CRIT_HOURLY_MESSAGES")
-                if [[ "$w_val" =~ ^[0-9]+$ && "$cr_val" =~ ^[0-9]+$ ]]; then
-                    update_cfg_num "WARN_HOURLY_MESSAGES" "$w_val"
-                    update_cfg_num "CRIT_HOURLY_MESSAGES" "$cr_val"
-                    update_cfg_num "WARN_HOURLY_RECIPIENTS" "$(( (w_val * 5) / 3 ))"
-                    update_cfg_num "CRIT_HOURLY_RECIPIENTS" "$(( (cr_val * 5) / 3 ))"
+                [[ -n "$w_val" && -n "$cr_val" ]] || continue
+                if [[ "$w_val" =~ ^[1-9][0-9]{0,8}$ && "$cr_val" =~ ^[1-9][0-9]{0,8}$ ]]; then
+                    update_cfg_num WARN_HOURLY_MESSAGES "$w_val" CRIT_HOURLY_MESSAGES "$cr_val" \
+                        WARN_HOURLY_RECIPIENTS "$(( (w_val * 5) / 3 ))" \
+                        CRIT_HOURLY_RECIPIENTS "$(( (cr_val * 5) / 3 ))" || limit_update_failed
+                else
+                    limit_update_failed
                 fi
                 ;;
             8)
@@ -4683,7 +5160,7 @@ submenu_thresholds() {
 # ------------------------------------------------------------------------------
 submenu_lock_control() {
     while true; do
-        load_config
+        load_config || return 1
         local lock_label="ON"
         [[ "$AUTO_LOCK_ON_CRITICAL" != "true" ]] && lock_label="OFF (Alert Only)"
         local hold_label="OFF"
@@ -4778,16 +5255,22 @@ submenu_lock_control() {
                     q_sender=$(ui_input_box "HOLD SENDER QUEUE" "Enter sender email to place on HOLD:" "")
                     if [[ -n "$q_sender" ]]; then
                         local h_cnt
-                        h_cnt=$(hold_sender_queue "$q_sender" "" "true")
-                        ui_msg_box "QUEUE HOLD RESULT" "Placed ${h_cnt:-0} queued email(s) from ${q_sender} on HOLD."
+                        if h_cnt=$(hold_sender_queue "$q_sender" "" "true"); then
+                            ui_msg_box "QUEUE HOLD RESULT" "Hold requested for ${h_cnt:-0} queued email(s) from ${q_sender}."
+                        else
+                            ui_msg_box "QUEUE HOLD FAILED" "Could not complete hold. Verify the current queue."
+                        fi
                     fi
                 elif [[ "$q_act" == "2" ]]; then
                     local q_sender
                     q_sender=$(ui_input_box "RELEASE HELD QUEUE" "Enter sender email to RELEASE from HOLD:" "")
                     if [[ -n "$q_sender" ]]; then
                         local r_cnt
-                        r_cnt=$(release_sender_held_queue "$q_sender")
-                        ui_msg_box "QUEUE RELEASE RESULT" "Released ${r_cnt:-0} held email(s) for ${q_sender}."
+                        if r_cnt=$(release_sender_held_queue "$q_sender"); then
+                            ui_msg_box "QUEUE RELEASE RESULT" "Release requested for ${r_cnt:-0} held email(s) for ${q_sender}."
+                        else
+                            ui_msg_box "QUEUE RELEASE FAILED" "Could not complete release. Verify the current queue."
+                        fi
                     fi
                 fi
                 ;;
@@ -4822,19 +5305,16 @@ remove_whitelist_exact() {
 # Upsert entry in whitelist.conf: removes any existing entry with the same email/@domain key before adding
 upsert_whitelist_entry() {
     local entry_line="$1"
-    [[ -z "$entry_line" ]] && return 0
-    mkdir -p "$(dirname "$WHITELIST_FILE")" 2>/dev/null || true
-    touch "$WHITELIST_FILE" 2>/dev/null || true
+    local wl_key wl_warn wl_crit
+    if [[ "$entry_line" == *$'\n'* ]] || ! parse_whitelist_entry "$entry_line"; then
+        printf 'Error: Expected an email or @domain with optional limits 0 < WARN < CRIT.\n' >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$WHITELIST_FILE")" || return 1
+    touch "$WHITELIST_FILE" || return 1
 
-    local norm_line="${entry_line//:/ }"
-    norm_line="${norm_line//\// }"
-    local entry_key=""
-    read -r entry_key _ <<< "$norm_line"
-    entry_key="${entry_key,,}"
-    [[ -z "$entry_key" ]] && return 0
-
-    local tmp_wl
-    tmp_wl=$(make_safe_tmp "zsm_wlu")
+    local tmp_wl entry_key="$wl_key"
+    tmp_wl=$(mktemp "${WHITELIST_FILE}.XXXXXX") || return 1
     awk -v k="$entry_key" '
         {
             raw = $0
@@ -4849,15 +5329,16 @@ upsert_whitelist_entry() {
             }
             print $0
         }
-    ' "$WHITELIST_FILE" > "$tmp_wl"
-    printf '%s\n' "$entry_line" >> "$tmp_wl"
-    mv -f "$tmp_wl" "$WHITELIST_FILE"
+    ' "$WHITELIST_FILE" > "$tmp_wl" &&
+    printf '%s\n' "$entry_line" >> "$tmp_wl" &&
+        chmod --reference="$WHITELIST_FILE" "$tmp_wl" &&
+        mv -f "$tmp_wl" "$WHITELIST_FILE" || { rm -f "$tmp_wl"; return 1; }
     _WL_LOADED=0
 }
 
 submenu_whitelist() {
     while true; do
-        load_config
+        load_config || return 1
         mkdir -p "$(dirname "$WHITELIST_FILE")" 2>/dev/null || true
         touch "$WHITELIST_FILE" 2>/dev/null || true
 
@@ -4884,7 +5365,7 @@ submenu_whitelist() {
                 local new_wl
                 new_wl=$(ui_input_box "ADD TO WHITELIST" "Enter email (marketing@domain.com) or domain (@domain.com):" "")
                 if [[ -n "$new_wl" ]]; then
-                    upsert_whitelist_entry "$new_wl"
+                    upsert_whitelist_entry "$new_wl" || { ui_msg_box "WHITELIST ERROR" "Entry was not saved."; continue; }
                     ui_msg_box "WHITELIST UPDATED" "Added '${new_wl}' to whitelist."
                 fi
                 ;;
@@ -4923,7 +5404,7 @@ submenu_whitelist() {
                     cl_warn=$(ui_input_box "CUSTOM WARN LIMIT (${LOOKBACK_MINUTES}m)" "Warning recipient limit for ${cl_acc}:" "500")
                     cl_crit=$(ui_input_box "CUSTOM CRIT LIMIT (${LOOKBACK_MINUTES}m)" "Critical lock recipient limit for ${cl_acc}:" "1000")
                     if [[ "$cl_warn" =~ ^[0-9]+$ && "$cl_crit" =~ ^[0-9]+$ ]]; then
-                        upsert_whitelist_entry "${cl_acc} ${cl_warn} ${cl_crit}"
+                        upsert_whitelist_entry "${cl_acc} ${cl_warn} ${cl_crit}" || { ui_msg_box "WHITELIST ERROR" "Expected a valid address and 0 < WARN < CRIT."; continue; }
                         ui_msg_box "CUSTOM LIMIT ADDED" "Saved '${cl_acc} ${cl_warn} ${cl_crit}' in ${WHITELIST_FILE}."
                     fi
                 fi
@@ -4938,7 +5419,7 @@ submenu_whitelist() {
 # ------------------------------------------------------------------------------
 submenu_logs_and_service() {
     while true; do
-        load_config
+        load_config || return 1
         local svc_label="ON (Running)"
         [[ "$MONITOR_ENABLED" != "true" ]] && svc_label="PAUSED (Disabled)"
 
@@ -4985,8 +5466,9 @@ submenu_logs_and_service() {
 # MAIN CONTROL PANEL (6 CLEAN ITEMS - 100% BACKWARD COMPATIBLE SHORTCUTS)
 # ------------------------------------------------------------------------------
 run_interactive_menu() {
+    ensure_config_file_exists || return 1
     while true; do
-        load_config
+        load_config || return 1
         resolve_zimbra_settings
 
         local mon_badge="ON"
@@ -5098,9 +5580,9 @@ case "$ACTION" in
             echo "Usage: zimbra-spam-monitor --whitelist-add <email@domain.com> [warn_limit crit_limit]"
             exit 1
         fi
-        load_config
+        load_config || exit 1
         shift
-        upsert_whitelist_entry "$*"
+        upsert_whitelist_entry "$*" || exit 1
         echo "[OK] Added '$*' to whitelist (${WHITELIST_FILE})."
         ;;
     --check-rbl|check-rbl)

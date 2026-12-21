@@ -17,7 +17,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 PKG_NAME = "zimbra-spam-monitor"
-PKG_VERSION = "1.3.2"
+PKG_VERSION = "1.3.3"
 PKG_RELEASE = "1"
 PKG_SUMMARY = "Zimbra Outbound Email Spam Monitor & Alert System (Telegram + Email + Webhook)"
 PKG_DESC = (
@@ -51,7 +51,7 @@ chmod 0644 /etc/cron.d/zimbra-spam-monitor 2>/dev/null || true
 chmod 0755 /usr/bin/zimbra-spam-monitor 2>/dev/null || true
 
 echo "======================================================================"
-echo " [OK] Installed successfully: zimbra-spam-monitor v1.3.2"
+echo " [OK] Installed successfully: zimbra-spam-monitor v1.3.3"
 echo "----------------------------------------------------------------------"
 echo " -> Run the command below to open the INTERACTIVE CONTROL PANEL:"
 echo "      zimbra-spam-monitor"
@@ -225,7 +225,7 @@ def build_deb(out_path: Path):
         f"Section: admin\n"
         f"Priority: optional\n"
         f"Architecture: all\n"
-        f"Depends: bash, gawk, curl, cron\n"
+        f"Depends: bash, gawk, curl, cron, util-linux, dnsutils\n"
         f"Installed-Size: {installed_kb}\n"
         f"Maintainer: {PKG_MAINTAINER}\n"
         f"Description: {PKG_SUMMARY}\n"
@@ -461,15 +461,15 @@ def build_rpm(out_path: Path):
         filelangs.append("")
 
     RPMLIB_FLAG = 0x0100000A
+    runtime_requires = ["/bin/bash", "/bin/sh", "gawk", "curl", "cronie", "util-linux", "bind-utils"]
     req_names = [
-        "/bin/bash",
-        "/bin/sh",
+        *runtime_requires,
         "rpmlib(CompressedFileNames)",
         "rpmlib(FileDigests)",
         "rpmlib(PayloadFilesHavePrefix)",
     ]
-    req_vers = ["", "", "3.0.4-1", "4.6.0-1", "4.0-1"]
-    req_flags = [0, 0, RPMLIB_FLAG, RPMLIB_FLAG, RPMLIB_FLAG]
+    req_vers = [""] * len(runtime_requires) + ["3.0.4-1", "4.6.0-1", "4.0-1"]
+    req_flags = [0] * len(runtime_requires) + [RPMLIB_FLAG] * 3
 
     main_tags = [
         (100, RPM_STRING_ARRAY, ["C"]),
@@ -514,6 +514,10 @@ def build_rpm(out_path: Path):
         (1125, RPM_STRING, "gzip"),
         (1126, RPM_STRING, "9"),
         (5011, RPM_INT32, 8),
+        # SHA-256 for the compressed and uncompressed RPM payload.
+        (5092, RPM_STRING_ARRAY, [hashlib.sha256(payload_gz).hexdigest()]),
+        (5093, RPM_INT32, 8),
+        (5097, RPM_STRING_ARRAY, [hashlib.sha256(cpio_raw).hexdigest()]),
     ]
 
     main_header_bytes = pack_rpm_header(main_tags, region_tag=63)

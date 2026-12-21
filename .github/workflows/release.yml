@@ -1,35 +1,78 @@
 name: Build & Publish Packages (.rpm & .deb)
 
 on:
+  pull_request:
   push:
     tags:
       - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gawk rpm
+
       - name: Build .deb and .rpm packages
+        id: packages
         run: |
           python3 packaging/build_rpm_deb.py
-          ls -lh *.deb *.rpm
+          version=$(bash src/zimbra-spam-monitor --version | awk '{print $NF}')
+          deb="zimbra-spam-monitor_${version}-1_all.deb"
+          rpm="zimbra-spam-monitor-${version}-1.noarch.rpm"
+          dpkg-deb --info "$deb"
+          rpm --checksig "$rpm"
+          rpm -qp --requires "$rpm"
+          stage=$(mktemp -d)
+          dpkg-deb --extract "$deb" "$stage"
+          cmp src/zimbra-spam-monitor "$stage/usr/bin/zimbra-spam-monitor"
+          cmp config/config.conf "$stage/etc/zimbra-spam-monitor/config.conf"
+          bash "$stage/usr/bin/zimbra-spam-monitor" --version
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          printf 'deb=%s\nrpm=%s\n' "$deb" "$rpm" >> "$GITHUB_OUTPUT"
 
       - name: Run Automated Test Suite
         run: |
           bash tests/run_test.sh
+          python3 tests/test_regressions.py
 
+      - name: Save verified packages
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-packages
+          path: |
+            ${{ steps.packages.outputs.deb }}
+            ${{ steps.packages.outputs.rpm }}
+          if-no-files-found: error
+
+  release:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installation-packages
+          path: release-packages
       - name: Create GitHub Release & Upload Packages
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
-            zimbra-spam-monitor_*.deb
-            zimbra-spam-monitor-*.rpm
+            release-packages/*.deb
+            release-packages/*.rpm
+          fail_on_unmatched_files: true
           generate_release_notes: true

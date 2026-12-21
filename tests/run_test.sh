@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# AUTOMATED TEST SUITE FOR ZIMBRA-SPAM-MONITOR v1.3.2 (16 STAGES)
+# AUTOMATED TEST SUITE FOR ZIMBRA-SPAM-MONITOR v1.3.3 (16 STAGES)
 # Verifies:
 #  1. Bash syntax & static Zero-Server/OS-Mutation safety audit
-#  2. 100% 7-bit ASCII encoding & valid v1.3.2-1 .deb / .rpm binary structures
+#  2. 100% 7-bit ASCII encoding & valid v1.3.3-1 .deb / .rpm binary structures
 #  3. Simulated single-server Zimbra environment (zimbra/mailbox/audit logs + mocks)
 #  4. Multi-signal scan cycle (--run), Amavis 2-hop, cache flush, exact 5m sys_tot
 #  5. Cooldown, Long Queue IDs, decoupled lock retry on zmprov fail, Held exclusion
@@ -63,9 +63,9 @@ for pat, label in forbidden_patterns:
 print(" -> [PASS] Bash syntax valid & 0 forbidden server/OS mutation commands detected.")
 PYEOF
 
-echo "=== [2/16] Verifying 100% ASCII encoding & v1.3.2 .deb / .rpm structures ==="
+echo "=== [2/16] Verifying 100% ASCII encoding & v1.3.3 .deb / .rpm structures ==="
 "$PY_CMD" - "$ROOT_DIR" << 'PYEOF'
-import gzip, struct, sys
+import gzip, hashlib, struct, sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -87,8 +87,8 @@ for f in ascii_files:
     non_ascii = [b for b in raw if b > 127]
     assert not non_ascii, f"Non-ASCII bytes found in {f}"
 
-deb_path = root / "zimbra-spam-monitor_1.3.2-1_all.deb"
-rpm_path = root / "zimbra-spam-monitor-1.3.2-1.noarch.rpm"
+deb_path = root / "zimbra-spam-monitor_1.3.3-1_all.deb"
+rpm_path = root / "zimbra-spam-monitor-1.3.3-1.noarch.rpm"
 
 assert deb_path.exists() and deb_path.stat().st_size > 5000, "Missing or empty .deb"
 assert rpm_path.exists() and rpm_path.stat().st_size > 5000, "Missing or empty .rpm"
@@ -110,14 +110,24 @@ if sig_total % 8 != 0:
 main_start = 96 + sig_total
 assert rpm_data[main_start:main_start+8] == b"\x8e\xad\xe8\x01\x00\x00\x00\x00", "Invalid RPM Main Header magic"
 main_entries, main_dlen = struct.unpack("!II", rpm_data[main_start+8:main_start+16])
-payload_start = main_start + 16 + main_entries * 16 + main_dlen
+main_data_start = main_start + 16 + main_entries * 16
+payload_start = main_data_start + main_dlen
+entries = {}
+for n in range(main_entries):
+    tag, kind, offset, count = struct.unpack_from("!IIII", rpm_data, main_start + 16 + n * 16)
+    if kind == 8:
+        entries[tag] = rpm_data[main_data_start + offset:payload_start].split(b"\0")[:count]
+rpm_requires = entries[1049]
+assert {b"gawk", b"curl", b"cronie", b"util-linux", b"bind-utils"}.issubset(rpm_requires)
 
 cpio_raw = gzip.decompress(rpm_data[payload_start:])
+assert entries[5092] == [hashlib.sha256(rpm_data[payload_start:]).hexdigest().encode()]
+assert entries[5097] == [hashlib.sha256(cpio_raw).hexdigest().encode()]
 assert cpio_raw.startswith(b"070701"), "Invalid CPIO newc header inside RPM"
 assert b"./usr/bin/zimbra-spam-monitor" in cpio_raw, "Missing binary in RPM CPIO"
 assert b"./etc/zimbra-spam-monitor/config.conf" in cpio_raw, "Missing config.conf in RPM CPIO"
 assert b"TRAILER!!!" in cpio_raw, "Missing CPIO TRAILER"
-print(" -> [PASS] 100% ASCII encoding & valid v1.3.2-1 .deb / .rpm binary structures verified.")
+print(" -> [PASS] 100% ASCII encoding & valid v1.3.3-1 .deb / .rpm binary structures verified.")
 PYEOF
 
 echo "=== [3/16] Setting up simulated single-server Zimbra environment ==="
@@ -291,7 +301,11 @@ for arg in "\$@"; do
         echo "" >> "$FAKE_WH_BODY"
     fi
 done
-echo '{"ok":true}'
+if [[ "\$*" == *"%{http_code}"* ]]; then
+    echo "204"
+else
+    echo '{"ok":true}'
+fi
 exit 0
 EOF
 chmod +x "$MOCK_CURL"
@@ -321,13 +335,16 @@ if [[ "$args" == *" TXT "* ]]; then
 fi
 if [[ "$args" == *"zen.spamhaus.org"* ]]; then
     if [[ -f "${ZSM_TEST_RBL_LISTED:-/nonexistent}" ]]; then
-        echo "127.0.0.2"
+        echo "test.example. 0 IN A 127.0.0.2"
     elif [[ -f "${ZSM_TEST_RBL_ERR:-/nonexistent}" ]]; then
-        echo "127.255.255.254"
+        echo "test.example. 0 IN A 127.255.255.254"
+    else
+        echo ";; ->>HEADER<<- status: NXDOMAIN,"
     fi
     exit 0
 fi
 if [[ "$args" == *"bl.spamcop.net"* || "$args" == *"bl.mailspike.net"* || "$args" == *"uceprotect"* || "$args" == *"psbl.surriel.com"* ]]; then
+    echo ";; ->>HEADER<<- status: NXDOMAIN,"
     exit 0
 fi
 if [[ "$args" == *"@1.1.1.1"* || "$args" == *"@8.8.8.8"* ]]; then
@@ -361,6 +378,7 @@ EOF
 chmod +x "$MOCK_LDAP"
 
 cp "$ROOT_DIR/config/config.conf" "$FAKE_CFG"
+sed -i 's|^AUTO_LOCK_ON_CRITICAL=.*|AUTO_LOCK_ON_CRITICAL="true"|' "$FAKE_CFG"
 sed -i "s|^ZIMBRA_LOG_FILE=.*|ZIMBRA_LOG_FILE=\"$FAKE_LOG\"|" "$FAKE_CFG"
 sed -i "s|^ZIMBRA_MAILBOX_LOG_FILE=.*|ZIMBRA_MAILBOX_LOG_FILE=\"$FAKE_MBOX_LOG\"|" "$FAKE_CFG"
 sed -i "s|^ZIMBRA_AUDIT_LOG_FILE=.*|ZIMBRA_AUDIT_LOG_FILE=\"$FAKE_AUDIT_LOG\"|" "$FAKE_CFG"
@@ -871,7 +889,7 @@ echo "=== [13/16] Verifying Self-RBL, Read-Only --audit, Webhook, JSONL & Outbox
 touch "$TEST_TMP/rbl_err"
 RBL_ERR_OUT=$(ZSM_CONFIG_FILE="$FAKE_CFG" ZSM_DIG_CMD="$MOCK_DIG" ZSM_HOST_CMD="/nonexistent/host" \
     ZSM_NSLOOKUP_CMD="/nonexistent/nslookup" ZSM_HOSTNAME_CMD="$MOCK_HOSTNAME" ZSM_HOSTNAME="mail.company.com" \
-    ZSM_TEST_RBL_ERR="$TEST_TMP/rbl_err" bash "$MONITOR_BIN" --check-rbl)
+    ZSM_TEST_RBL_ERR="$TEST_TMP/rbl_err" bash "$MONITOR_BIN" --check-rbl) || [[ $? == 2 ]]
 echo "$RBL_ERR_OUT" | grep -q "\[QUERY_ERROR\]"
 if echo "$RBL_ERR_OUT" | grep -q "\[LISTED!\]"; then
     echo " -> [FAIL] Spamhaus 127.255.255.254 query error was falsely reported as LISTED!"

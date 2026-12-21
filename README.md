@@ -1,4 +1,4 @@
-# Zimbra Outbound Spam Monitor (`zimbra-spam-monitor` v1.3.2)
+# Zimbra Outbound Spam Monitor (`zimbra-spam-monitor` v1.3.3)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/0xAndyNew/Monitor-Email-Spam-Zimbra?color=blue)](https://github.com/0xAndyNew/Monitor-Email-Spam-Zimbra/releases)
@@ -24,23 +24,23 @@ Built specifically for production single-server and multi-domain Zimbra servers 
 
 ## 1. Quick Installation from GitHub Releases (`.rpm` & `.deb`)
 
-Releases page: https://github.com/0xAndyNew/Monitor-Email-Spam-Zimbra/releases/tag/v1.3.2
+Use the packages in this checkout or download a published version from [GitHub Releases](https://github.com/0xAndyNew/Monitor-Email-Spam-Zimbra/releases). New installations start with automatic locking and holding disabled.
+
+**Upgrading from v1.3.2** can retain automatic locking and a longer burst window from the old scheduling menu. Check `zimbra-spam-monitor --status` and review `AUTO_LOCK_ON_CRITICAL` and `LOOKBACK_MINUTES` in `config.conf`. The default thresholds assume a five-minute window. Use one `KEY=value` per line, quote values containing spaces and keep each warning threshold below its critical threshold. The scan stops on invalid settings.
 
 ### A. RHEL / CentOS / Rocky Linux / AlmaLinux (`.rpm`)
 Run as `root` on your Zimbra server:
 ```bash
-wget -O zimbra-spam-monitor-1.3.2-1.noarch.rpm https://github.com/0xAndyNew/Monitor-Email-Spam-Zimbra/releases/download/v1.3.2/zimbra-spam-monitor-1.3.2-1.noarch.rpm
-rpm -Uvh zimbra-spam-monitor-1.3.2-1.noarch.rpm
+rpm -Uvh zimbra-spam-monitor-1.3.3-1.noarch.rpm
 ```
-*(Or: `yum localinstall -y zimbra-spam-monitor-1.3.2-1.noarch.rpm`)*
+*(Or: `yum localinstall -y zimbra-spam-monitor-1.3.3-1.noarch.rpm`)*
 
 ### B. Ubuntu / Debian (`.deb`)
 Run as `root` on your Zimbra server:
 ```bash
-wget -O zimbra-spam-monitor_1.3.2-1_all.deb https://github.com/0xAndyNew/Monitor-Email-Spam-Zimbra/releases/download/v1.3.2/zimbra-spam-monitor_1.3.2-1_all.deb
-apt install -y ./zimbra-spam-monitor_1.3.2-1_all.deb
+apt install -y ./zimbra-spam-monitor_1.3.3-1_all.deb
 ```
-*(Or: `dpkg -i zimbra-spam-monitor_1.3.2-1_all.deb && apt-get install -f -y`)*
+*(Or: `dpkg -i zimbra-spam-monitor_1.3.3-1_all.deb && apt-get install -f -y`)*
 
 ---
 
@@ -56,17 +56,18 @@ apt install -y ./zimbra-spam-monitor_1.3.2-1_all.deb
 | **4** | **Failed Rate (%)** | `(Deferred + Bounced + Expired) / Recipients * 100%` | `>= 30%` *(min `20` rcpts)* | `>= 50%` *(min `40` rcpts & `Msgs >= 10`)* |
 | **5** | **Distinct Source /24s** | Distinct `/24` IPv4 (`/64` IPv6) nets *(incl. real Webmail `oip=` from `mailbox.log`)* | `>= 3` nets *(min `10` msgs)* | `>= 5` nets *(min `20` msgs)* |
 | **6** | **Sender Spoofing** | Authenticated `sasl_username != external From` *(counted once per message)* | `>= 3` msgs | `>= 10` msgs |
-| **7** | **Amavis SPAM / RBL** | Amavis `SPAM/SPAMMY/INFECTED/BANNED` (`Hits >= 6.0`) or MX `5.7.1/4.7.28`/RBL *(auto-forward safe)* | `>= 3` signals | `>= 10` signals *(SASL or w/ volume/spoof)* |
+| **7** | **Amavis SPAM / RBL** | Amavis verdict or a remote spam rejection such as `4.7.28`, deduplicated by root Queue-ID | `>= 3` signals | `>= 10` signals *(SASL or with volume/spoof evidence)* |
 | **8** | **Account Live Queue** | Active + Deferred queue per sender *(Held `!` mail excluded)* | `>= 40` emails | `>= 100` emails |
 | **9** | **Low-and-Slow (1h/24h)** | Idempotent 5m submission buckets merged via `max()` | `300/1h` or `1500/24h` | `600/1h` msgs *(24h is WARN-only)* |
 | **10** | **Brute-Force / Auth** | `audit.log` + Postfix SASL failures (`>= 50`/IP summary; login after `>= 5` fails) | Consolidated / Account WARN | Never locks brute-force victims |
 | **11** | **Composite Risk Score** | Weighted `0-100` score across simultaneous weak signals | `>= 60` *(>= 2 signals)* | `>= 85` *(>= 3 signals, >= 1 quality)* |
 
 ### Production Accuracy & Reliability Safeguards:
-- **Zero False-Lock Protections**:
-  - Single legitimate CC/BCC announcements (`Msgs < 10`) never trigger `CRITICAL` auto-lock (including on transient DNS/ISP `deferred` spikes); Spoof & Amavis counts are per unique message (`root_qid`), not multiplied by CC recipients.
-  - **Inbound Spoof DoS Immunity**: Explicitly tracks unauthenticated external Internet clients across Amavis `127.0.0.1:10025` re-injection and `postfix/lmtp[` hops so forged inbound spam can never be attributed to or lock an internal mailbox.
-  - **Lock Circuit Breaker (`MAX_LOCKS_PER_CYCLE=5`) & System Account Shield**: Caps new auto-locks per cycle to prevent mass locking during ISP/DNS outages, and protects built-in Zimbra system accounts (`spam.*`, `ham.*`, `virus-quarantine.*`, `galsync.*`) plus optional `PROTECTED_ACCOUNTS` (alert only).
+- **Account protection**
+  - Automatic locking requires evidence from multiple verified submissions. Spoof, Amavis and remote spam-rejection counts are deduplicated by root Queue-ID.
+  - Each mailbox send can corroborate one local root Queue-ID for the same account within five seconds. Recipients and retries share that match. Unmatched local mail is counted for alerts.
+  - The monitor tracks SASL and trusted submission data through Amavis and LMTP. Queue pressure and delivery failures can raise alerts and require independent submission evidence for automatic action.
+  - `MAX_LOCKS_PER_CYCLE=5` caps automatic lock and cache-flush attempts, including failures. System accounts and `PROTECTED_ACCOUNTS` stay in alert-only mode.
   - Auto-forwarding users receiving spam that remote MX (e.g. Gmail) rejects with `5.7.1` from `webmail/local` origin stay `WARNING` only unless accompanied by SASL, spoofing, or volume signals.
   - Tracks Postfix SMTP (`postfix/smtp[`), delivery error (`postfix/error[`), and single-server internal mailbox delivery post-Amavis (`postfix/lmtp[` on port 7025) while strictly ignoring incoming external deliveries.
   - Mobile 4G/5G users rotating IPs inside the same carrier `/24` subnet count as 1 subnet.
@@ -74,12 +75,12 @@ apt install -y ./zimbra-spam-monitor_1.3.2-1_all.deb
   - Held (`!`) queue messages are excluded from Account Queue thresholds so locked accounts stop re-alerting once held.
   - Per-account Custom Limits in `whitelist.conf` (`marketing@company.com 500 1000`) allow higher volume while still catching spoofing or malware, with automatic duplicate removal (`upsert_whitelist_entry`).
 - **Immediate & Resilient Containment**:
-  - **Single-JVM Lock + Per-Account Cache Flush**: Batches `ma <user> zimbraAccountStatus locked`, status verification, and `fc account <user>` into **one single `zmprov` JVM** (50% lower CPU/RAM spike) to terminate active Webmail/SOAP/ActiveSync tokens immediately.
-  - **Decoupled Remediation**: Lock attempts run before alert cooldown -- if `zmprov` fails transiently, the next cycle retries immediately instead of waiting 30 minutes.
+  - A single `zmprov` invocation can lock the account, verify its status and flush its cache.
+  - Failed locks and cache flushes can be retried independently of alert cooldown. Pending retries expire after 15 minutes or three total attempts. Manual unlock clears pending actions. Changes to detection thresholds or the sender's custom limits cancel pending lock retries.
   - **Desync Self-Healing**: If an admin manually unlocks an account via Zimbra Web UI and normal traffic resumes, the stale lock record is cleared cleanly; if `CRITICAL` spam resumes, it automatically `RE-LOCK`s.
-  - **Spoof-Aware Queue Hold**: When enabled, holds queued messages by both envelope sender and correlated SASL Queue-IDs.
-- **Zero Lost Alerts**:
-  - **Outbox Retry Queue** (`/var/lib/zimbra-spam-monitor/outbox/`): Automatically retries failed Telegram/Email/Webhook sends on subsequent cycles (up to 6 retries / 60m).
+  - Automatic queue holds use corroborated Queue-IDs after a confirmed lock. They follow the account protection settings.
+- **Alert delivery**
+  - **Outbox Retry Queue** (`/var/lib/zimbra-spam-monitor/outbox/`) retries transient delivery failures up to six times in one hour. Disabling a channel pauses retries while the expiry clock continues.
   - **Telegram Flood Protection**: Respects `429 retry_after`, enforces 4000-char cap, batches overflow beyond `MAX_ALERTS_PER_CYCLE=8` into 1 summary.
   - **Self-RBL Monitor (`--check-rbl`)**: Checks server IP against active DNSBLs (`zen.spamhaus.org`, `bl.spamcop.net`, `bl.mailspike.net`, `dnsbl-1.uceprotect.net`, `psbl.surriel.com`), treats Spamhaus `127.255.255.x` as query error (never false blacklist), alerts only on state transitions.
   - **Monitor Health Check**: Alerts if `/var/log/zimbra.log` is missing or stale (> 30m).
@@ -101,14 +102,14 @@ zimbra-spam-monitor
 
 ```text
 ==============================================================================
- ZIMBRA SPAM MONITOR v1.3.2
+ ZIMBRA SPAM MONITOR v1.3.3
 ------------------------------------------------------------------------------
- Service: ON | Check: Every 5 mins | Auto-Lock: ON | TG: ON | Mail: ON
+ Service: ON | Check: Every 5 mins | Auto-Lock: OFF | TG: ON | Mail: ON
 ------------------------------------------------------------------------------
   [1 ] Live Status & Queue
   [2 ] Alerts & Test          (Telegram / Email / Webhook / Test)
   [3 ] Spam Limits & Schedule (Limit: 100/200 | 5m | 1h: 300/600)
-  [4 ] Unlock & Auto-Lock     (Auto-Lock: ON | Queue Control)
+  [4 ] Unlock & Auto-Lock     (Auto-Lock: OFF | Queue Control)
   [5 ] Whitelist & Limits     (Trusted & Custom Per-User Limits)
   [6 ] Logs, RBL & Audit      (Service: ON | Read-Only Audit)
   [0 ] Exit
@@ -120,7 +121,7 @@ zimbra-spam-monitor
 - **[2] Alerts & Test**: Manage Telegram Bot Token & Chat ID (`[1]`), Email/SMTP settings (`[2]`), send test alerts (`[3]`), and Webhook settings (`[4]`, `generic`/`slack`/`discord`).
 - **[3] Spam Limits & Schedule**:
   - `[1]` Quick Preset (`Strict 50/100` | `Normal 100/200` | `High-Volume 200/400`).
-  - `[2]` Check Schedule (Cron interval `1..30m` or Pause) & `[3]` Repeat Cooldown.
+  - `[2]` sets cron independently of the burst window. Longer intervals evaluate preceding windows individually. `[3]` sets repeat cooldown.
   - `[4]` 5-minute Email Limit (`WARN_RECIPIENTS` / `CRIT_RECIPIENTS`).
   - `[5]` Failed delivery rate percentage & `[6]` Postfix queue limit per user.
   - `[7]` Hourly Limit (1h Low-and-Slow message limits).
@@ -138,8 +139,8 @@ zimbra-spam-monitor                             # Open Interactive Control Panel
 zimbra-spam-monitor --status                    # Live 5-min status table & Postfix queue
 zimbra-spam-monitor --test                      # Send test notification (Telegram/Email/Webhook)
 zimbra-spam-monitor --unlock user@dom.com       # Unlock account, clear cooldown & 1h/24h history
-zimbra-spam-monitor --whitelist-add a@b.c       # Full bypass whitelist entry
-zimbra-spam-monitor --whitelist-add a@b.c 500 1000  # Per-account custom WARN/CRIT limits
+zimbra-spam-monitor --whitelist-add user@example.com       # Full bypass whitelist entry
+zimbra-spam-monitor --whitelist-add user@example.com 500 1000  # Per-account custom WARN/CRIT limits
 zimbra-spam-monitor --check-rbl                 # Read-only DNSBL blacklist check for server IP
 zimbra-spam-monitor --audit                     # 100% read-only Zimbra anti-spam posture audit
 ```
@@ -147,10 +148,10 @@ zimbra-spam-monitor --audit                     # 100% read-only Zimbra anti-spa
 ### Sample Live Status Output (`--status`):
 ```text
 ==============================================================================
- ZIMBRA SPAM MONITOR v1.3.2 - LIVE SYSTEM STATUS (LAST 5 MINS)
+ ZIMBRA SPAM MONITOR v1.3.3 - LIVE SYSTEM STATUS (LAST 5 MINS)
 ==============================================================================
  Zimbra Server   : mail.company.com (103.56.158.99)
- Monitor Status  : true | Range: 5m | Cooldown: 30m | Auto-Lock: true
+ Monitor Status  : true | Range: 5m | Cooldown: 30m | Auto-Lock: false
  Alert Channels  : TG=true | Mail=true (admin@company.com) | Webhook=false | Outbox=0
  Locked Accounts : 0 (None)
  System Outbound : 12 emails (Sent: 12 | Deferred: 0 | Bounced: 0)
@@ -193,6 +194,7 @@ zimbra-spam-monitor --audit                     # 100% read-only Zimbra anti-spa
 ```bash
 python3 packaging/build_rpm_deb.py
 bash tests/run_test.sh
+python3 tests/test_regressions.py
 ```
 
 ---

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-`zimbra-spam-monitor` (v1.3.2) is an ultra-lightweight, multi-signal & multi-window outbound email spam detection, alerting (Telegram + Email + Webhook + JSONL), and single-account auto-locking tool for Zimbra Collaboration Suite (ZCS) on Linux. It operates without persistent background daemons via cron checks, minimizes CPU/RAM with early timestamp pruning and per-second `mktime()` caching, and avoids periodic Zimbra JVM (`zmprov`) calls.
+`zimbra-spam-monitor` (v1.3.3) monitors Zimbra outbound spam on Linux. It runs from cron, sends notifications and can lock individual accounts when automatic locking is enabled and submission evidence supports the decision.
 
 ## Strict Safety Invariant (Zero Mail Server / OS Mutation)
 
@@ -19,11 +19,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 # Run the full 16-stage automated test suite
 bash tests/run_test.sh
+python3 tests/test_regressions.py
 ```
 
 The 16 stages cover:
 1. Bash syntax (`bash -n`) & static Zero-Server/OS-Mutation safety audit
-2. 100% 7-bit ASCII encoding & `.deb`/`.rpm` `v1.3.2-1` binary structure inspection
+2. 7-bit ASCII encoding and v1.3.3 package structure and dependencies
 3. Simulated single-server Zimbra environment (`zimbra.log`, `mailbox.log`, `audit.log` + mocks)
 4. Multi-signal scan (`--run`), Amavis 2-hop correlation, `zmprov fc account`, exact 5m `sys_tot`
 5. Cooldown, Long Queue IDs, decoupled lock retry on `zmprov` failure, Held (`!`) queue exclusion
@@ -48,8 +49,8 @@ python3 packaging/build_rpm_deb.py
 ```
 
 Generated packages in repository root:
-- `zimbra-spam-monitor_1.3.2-1_all.deb`
-- `zimbra-spam-monitor-1.3.2-1.noarch.rpm`
+- `zimbra-spam-monitor_1.3.3-1_all.deb`
+- `zimbra-spam-monitor-1.3.3-1.noarch.rpm`
 
 ### Local CLI & Mock Environment Variables
 
@@ -93,4 +94,4 @@ Available mock/override environment variables:
   - `outbox/`: Retry queue (up to 6 retries / 60m) for failed Telegram/Email/Webhook alerts.
   - `rbl_state.db` & `rbl_last_check.ts`: Self-RBL state-change tracker.
   - `attacker_ips.log`: Passive attacker IP log for external SIEM/firewall consumption.
-- **100% 7-Bit ASCII Encoding Rule**: All repository files must strictly contain 7-bit ASCII bytes (0-127).
+- Runtime files and tests use 7-bit ASCII. The Vietnamese operator guide uses UTF-8.
